@@ -1,0 +1,4 @@
+/target/
+lypy-switchd.stripped
+*.log
+src/*.pre-*

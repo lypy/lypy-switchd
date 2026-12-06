@@ -1,0 +1,2249 @@
+#![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, unused_imports, suspicious_runtime_symbol_definitions)]
+
+#[cfg(feature = "openbcm")]
+pub mod ffi {
+    #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, unused_imports, suspicious_runtime_symbol_definitions)]
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+
+#[cfg(not(feature = "openbcm"))]
+pub mod ffi {
+    #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code)]
+    pub type bcm_stat_val_e = u32;
+    pub type bcm_stg_stp_e = u32;
+    pub type bcm_switch_control_e = u32;
+
+    pub const BCM_IF_INVALID: i32 = -1;
+    pub const BCM_L2_STATION_ARP_RARP: u32 = 16;
+    pub const BCM_L2_STATION_IPV4: u32 = 4;
+    pub const BCM_L2_STATION_IPV6: u32 = 8;
+    pub const BCM_L3_DST_DISCARD: u32 = 1048576;
+    pub const BCM_L3_L2TOCPU: u32 = 4096;
+    pub const BCM_PORT_FLOOD_BLOCK_BCAST: u32 = 1;
+    pub const BCM_PORT_FLOOD_BLOCK_UNKNOWN_MCAST: u32 = 4;
+    pub const BCM_PORT_FLOOD_BLOCK_UNKNOWN_UCAST: u32 = 2;
+    pub const BCM_PORT_LEARN_ARL: u32 = 1;
+    pub const BCM_PORT_LEARN_FWD: u32 = 4;
+    pub const bcm_stat_val_e_snmpIfInOctets: bcm_stat_val_e = 0;
+    pub const bcm_stat_val_e_snmpIfInUcastPkts: bcm_stat_val_e = 1;
+    pub const bcm_stat_val_e_snmpIfInNUcastPkts: bcm_stat_val_e = 2;
+    pub const bcm_stat_val_e_snmpIfInDiscards: bcm_stat_val_e = 3;
+    pub const bcm_stat_val_e_snmpIfInErrors: bcm_stat_val_e = 4;
+    pub const bcm_stat_val_e_snmpIfOutOctets: bcm_stat_val_e = 6;
+    pub const bcm_stat_val_e_snmpIfOutUcastPkts: bcm_stat_val_e = 7;
+    pub const bcm_stat_val_e_snmpIfOutNUcastPkts: bcm_stat_val_e = 8;
+    pub const bcm_stat_val_e_snmpIfOutDiscards: bcm_stat_val_e = 9;
+    pub const bcm_stat_val_e_snmpIfOutErrors: bcm_stat_val_e = 10;
+    pub const bcm_stat_val_e_snmpIfInBroadcastPkts: bcm_stat_val_e = 74;
+    pub const bcm_stat_val_e_snmpIfInMulticastPkts: bcm_stat_val_e = 75;
+    pub const bcm_stat_val_e_snmpIfOutBroadcastPkts: bcm_stat_val_e = 76;
+    pub const bcm_stat_val_e_snmpIfOutMulticastPkts: bcm_stat_val_e = 77;
+    pub const bcm_stg_stp_e_BCM_STG_STP_FORWARD: bcm_stg_stp_e = 4;
+    pub const bcm_switch_control_e_bcmSwitchArpReplyToCpu: bcm_switch_control_e = 84;
+    pub const bcm_switch_control_e_bcmSwitchArpRequestToCpu: bcm_switch_control_e = 86;
+    pub const bcm_switch_control_e_bcmSwitchDhcpPktToCpu: bcm_switch_control_e = 94;
+    pub const bcm_switch_control_e_bcmSwitchIgmpPktToCpu: bcm_switch_control_e = 92;
+    pub const bcm_switch_control_e_bcmSwitchL3EgressMode: bcm_switch_control_e = 230;
+    pub const bcm_switch_control_e_bcmSwitchL3HeaderErrToCpu: bcm_switch_control_e = 23;
+    pub const bcm_switch_control_e_bcmSwitchL3IngressInterfaceMapSet: bcm_switch_control_e = 639;
+    pub const bcm_switch_control_e_bcmSwitchL3IngressMode: bcm_switch_control_e = 232;
+    pub const bcm_switch_control_e_bcmSwitchL3MtuFailToCpu: bcm_switch_control_e = 129;
+    pub const bcm_switch_control_e_bcmSwitchL3SlowpathToCpu: bcm_switch_control_e = 48;
+    pub const bcm_switch_control_e_bcmSwitchL3UcTtlErrToCpu: bcm_switch_control_e = 47;
+    pub const bcm_switch_control_e_bcmSwitchL3UcastTtl1ToCpu: bcm_switch_control_e = 250;
+    pub const bcm_switch_control_e_bcmSwitchMldPktToCpu: bcm_switch_control_e = 96;
+    pub const bcm_switch_control_e_bcmSwitchNdPktToCpu: bcm_switch_control_e = 89;
+    pub const bcm_switch_control_e_bcmSwitchNonIpL3ErrToCpu: bcm_switch_control_e = 22;
+    pub const bcm_switch_control_e_bcmSwitchUnknownIpmcToCpu: bcm_switch_control_e = 19;
+    pub const bcm_switch_control_e_bcmSwitchUnknownL3DestToCpu: bcm_switch_control_e = 26;
+    pub const bcm_switch_control_e_bcmSwitchV4L3DstMissToCpu: bcm_switch_control_e = 43;
+    pub const bcm_switch_control_e_bcmSwitchV4ResvdMcPktToCpu: bcm_switch_control_e = 98;
+    pub const bcm_switch_control_e_bcmSwitchV6L3DstMissToCpu: bcm_switch_control_e = 40;
+    pub const bcm_switch_control_e_bcmSwitchV6ResvdMcPktToCpu: bcm_switch_control_e = 101;
+}
+
+#[repr(C)]
+pub struct kcom_chan_t {
+    pub open: unsafe extern "C" fn(name: *mut c_char) -> *mut c_void,
+    pub close: unsafe extern "C" fn(handle: *mut c_void) -> c_int,
+    pub send: unsafe extern "C" fn(handle: *mut c_void, msg: *mut c_void, len: c_uint, bufsz: c_uint) -> c_int,
+    pub recv: unsafe extern "C" fn(handle: *mut c_void, msg: *mut c_void, bufsz: c_uint) -> c_int,
+}
+
+#[repr(C)]
+pub struct soc_knet_vectors_t {
+    pub kcom: kcom_chan_t,
+    pub irq_mask_set: unsafe extern "C" fn(unit: c_int, addr: u32, mask: u32) -> c_int,
+    pub hw_unit_get: unsafe extern "C" fn(unit: c_int, inverse: c_int) -> c_int,
+}
+
+#[cfg(feature = "openbcm")]
+unsafe extern "C" {
+    fn diag_init();
+    fn cmdlist_init();
+    fn system_init(unit: c_int) -> c_int;
+    fn soc_knet_config(vect: *mut soc_knet_vectors_t) -> c_int;
+    fn bcm_knet_kcom_open(name: *mut c_char) -> *mut c_void;
+    fn bcm_knet_kcom_close(handle: *mut c_void) -> c_int;
+    fn bcm_knet_kcom_msg_send(handle: *mut c_void, msg: *mut c_void, len: c_uint, bufsz: c_uint) -> c_int;
+    fn bcm_knet_kcom_msg_recv(handle: *mut c_void, msg: *mut c_void, bufsz: c_uint) -> c_int;
+    fn bde_irq_mask_set(unit: c_int, addr: u32, mask: u32) -> c_int;
+    fn bde_hw_unit_get(unit: c_int, inverse: c_int) -> c_int;
+    fn bcm_linkscan_enable_set(unit: c_int, us: c_int) -> c_int;
+    fn bcm_linkscan_register(
+        unit: c_int,
+        f: Option<unsafe extern "C" fn(c_int, ffi::bcm_port_t, *mut ffi::bcm_port_info_t)>,
+    ) -> c_int;
+    fn bcm_stat_sync(unit: c_int) -> c_int;
+    fn bcm_port_sample_rate_set(
+        unit: c_int,
+        port: ffi::bcm_port_t,
+        ingress_rate: c_int,
+        egress_rate: c_int,
+    ) -> c_int;
+    fn bcm_knet_netif_traverse(
+        unit: c_int,
+        trav_fn: Option<unsafe extern "C" fn(c_int, *mut ffi::bcm_knet_netif_t, *mut c_void) -> c_int>,
+        user_data: *mut c_void,
+    ) -> c_int;
+    fn bcm_knet_netif_destroy(unit: c_int, netif_id: c_int) -> c_int;
+    fn bcm_knet_filter_traverse(
+        unit: c_int,
+        trav_fn: Option<unsafe extern "C" fn(c_int, *mut ffi::bcm_knet_filter_t, *mut c_void) -> c_int>,
+        user_data: *mut c_void,
+    ) -> c_int;
+    fn bcm_knet_filter_destroy(unit: c_int, filter_id: c_int) -> c_int;
+    fn bcm_rx_register(
+        unit: c_int,
+        name: *const c_char,
+        callback: Option<unsafe extern "C" fn(c_int, *mut ffi::bcm_pkt_t, *mut c_void) -> ffi::bcm_rx_t>,
+        priority: u8,
+        cookie: *mut c_void,
+        flags: u32,
+    ) -> c_int;
+    fn bcm_port_speed_get(unit: c_int, port: ffi::bcm_port_t, speed: *mut c_int) -> c_int;
+}
+
+#[cfg(feature = "openbcm")]
+unsafe extern "C" fn collect_knet_filter_id(
+    _unit: c_int,
+    filter: *mut ffi::bcm_knet_filter_t,
+    user_data: *mut c_void,
+) -> c_int {
+    if !filter.is_null() && !user_data.is_null() {
+        unsafe {
+            let ids = &mut *(user_data as *mut Vec<c_int>);
+            ids.push((*filter).id);
+        }
+    }
+    0
+}
+
+#[cfg(feature = "openbcm")]
+static SFLOW_RX_SENDER: Mutex<Option<mpsc::SyncSender<RawSampledPacket>>> = Mutex::new(None);
+static SFLOW_RX_DROPS: AtomicU32 = AtomicU32::new(0);
+
+pub fn take_sflow_rx_drops() -> u32 {
+    SFLOW_RX_DROPS.swap(0, Ordering::Relaxed)
+}
+
+#[cfg(feature = "openbcm")]
+const RX_REASON_SAMPLE_SOURCE: usize = 60;
+#[cfg(feature = "openbcm")]
+const BCM_RCO_F_ALL_COS: u32 = 0x4000_0000;
+#[cfg(feature = "openbcm")]
+const BCM_RX_NOT_HANDLED_VAL: ffi::bcm_rx_t = 1;
+#[cfg(feature = "openbcm")]
+const BCM_RX_HANDLED_VAL: ffi::bcm_rx_t = 2;
+
+#[cfg(feature = "openbcm")]
+unsafe extern "C" fn sflow_rx_trampoline(
+    _unit: c_int,
+    pkt: *mut ffi::bcm_pkt_t,
+    _cookie: *mut c_void,
+) -> ffi::bcm_rx_t {
+    if pkt.is_null() {
+        return BCM_RX_NOT_HANDLED_VAL;
+    }
+    let pkt_ref = unsafe { &*pkt };
+    let word = RX_REASON_SAMPLE_SOURCE / 32;
+    let bit = RX_REASON_SAMPLE_SOURCE % 32;
+    if word >= pkt_ref.rx_reasons.pbits.len() || (pkt_ref.rx_reasons.pbits[word] & (1u32 << bit)) == 0 {
+        return BCM_RX_NOT_HANDLED_VAL;
+    }
+    let Ok(rx_port) = LogicalPort::try_new(pkt_ref.rx_port as i32) else {
+        return BCM_RX_HANDLED_VAL;
+    };
+    let max_copy: usize = 256;
+    let mut header = Vec::with_capacity(max_copy.min(pkt_ref.pkt_len as usize));
+    if !pkt_ref.pkt_data.is_null() && pkt_ref.blk_count > 0 {
+        let blks = unsafe { std::slice::from_raw_parts(pkt_ref.pkt_data, pkt_ref.blk_count as usize) };
+        for blk in blks {
+            if header.len() >= max_copy {
+                break;
+            }
+            if !blk.data.is_null() && blk.len > 0 {
+                let take = (blk.len as usize).min(max_copy - header.len());
+                let slice = unsafe { std::slice::from_raw_parts(blk.data, take) };
+                header.extend_from_slice(slice);
+            }
+        }
+    }
+    let wire_len = pkt_ref.pkt_len as u32;
+    let payload_max = wire_len.saturating_sub(4) as usize;
+    if header.len() > payload_max && payload_max >= 14 {
+        header.truncate(payload_max);
+    }
+    if header.len() >= 14 {
+        if let Ok(guard) = SFLOW_RX_SENDER.try_lock()
+            && let Some(ref tx) = *guard
+            && tx.try_send(RawSampledPacket { rx_port, wire_len, header }).is_err()
+        {
+            SFLOW_RX_DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    BCM_RX_HANDLED_VAL
+}
+
+#[cfg(feature = "openbcm")]
+unsafe extern "C" fn collect_knet_netif_id(
+    _unit: c_int,
+    netif: *mut ffi::bcm_knet_netif_t,
+    user_data: *mut c_void,
+) -> c_int {
+    if !netif.is_null() && !user_data.is_null() {
+        unsafe {
+            let ids = &mut *(user_data as *mut Vec<c_int>);
+            ids.push((*netif).id);
+        }
+    }
+    0
+}
+
+#[cfg(feature = "openbcm")]
+static LINKSCAN_PORTS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
+
+#[cfg(feature = "openbcm")]
+unsafe extern "C" fn linkscan_trampoline(
+    _unit: c_int,
+    port: ffi::bcm_port_t,
+    info: *mut ffi::bcm_port_info_t,
+) {
+    if info.is_null() {
+        return;
+    }
+    let link_up = unsafe { (*info).linkstatus != 0 };
+    if let Ok(guard) = LINKSCAN_PORTS.lock() {
+        if let Some(ref map) = *guard {
+            if let Some(ifname) = map.get(&port) {
+                let _ = crate::platform::write_knet_link_state(ifname, link_up);
+            }
+        }
+    }
+}
+
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "openbcm")]
+use std::collections::HashMap;
+#[cfg(feature = "openbcm")]
+use std::ffi::CString;
+use std::fmt;
+#[cfg(feature = "openbcm")]
+use std::mem::MaybeUninit;
+use std::net::IpAddr;
+
+use crate::sflow::RawSampledPacket;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+
+use crate::types::{
+    BridgeVid, CreatableEgress, DeletableRoute, DynamicEgressId, EcmpGroupId, EcmpPaths,
+    ExternalVid, FieldActionKind, FieldGroupId, FieldRule, HostTarget, HwVlan, KnetVlanMapping,
+    LogicalPort, PortOrCpu, PortPvid, RifId, RifVlan, RoutePrefix, RouteTarget, SeededVrf,
+    SpecificPrefix, StaticTrapId, SubifInternalVid, TrapVid, UnicastMac, VtPortGroupId,
+};
+use std::os::raw::{c_char, c_int, c_uint, c_void};
+#[cfg(feature = "openbcm")]
+use std::sync::Mutex;
+
+const BCM_E_NOT_FOUND: c_int = -7;
+const BCM_E_EXISTS: c_int = -8;
+const BCM_E_BUSY: c_int = -10;
+const BCM_E_UNAVAIL: c_int = -16;
+
+#[cfg(feature = "openbcm")]
+#[unsafe(no_mangle)]
+pub static mut bde: *mut ffi::ibde_t = std::ptr::null_mut();
+
+#[cfg(feature = "openbcm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn bde_create() -> c_int {
+    let mut bus = ffi::linux_bde_bus_t {
+        be_pio: 0,
+        be_packet: 0,
+        be_other: 0,
+    };
+    unsafe { ffi::linux_bde_create(&mut bus, &raw mut bde) }
+}
+
+#[cfg(feature = "openbcm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn pci_config_getw(_dev: *mut c_void, _addr: u32) -> u32 {
+    0xffff_ffff
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdkError {
+    pub op: &'static str,
+    pub code: i32,
+    pub detail: String,
+}
+
+impl SdkError {
+    pub fn new(op: &'static str, code: i32, detail: impl Into<String>) -> Self {
+        Self {
+            op,
+            code,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for SdkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failed (rv={}): {}", self.op, self.code, self.detail)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VlanTranslateSpec {
+    pub unit: i32,
+    pub logical_port: LogicalPort,
+    pub port_group_id: VtPortGroupId,
+    pub outer_vid: ExternalVid,
+    pub internal_vid: SubifInternalVid,
+    pub prio: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3IntfSpec {
+    pub unit: i32,
+    pub intf_id: RifId,
+    pub vid: RifVlan,
+    pub vrf: SeededVrf,
+    pub mac: UnicastMac,
+    pub mtu: i32,
+    pub with_id: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3IngressSpec {
+    pub unit: i32,
+    pub ingress_intf_id: RifId,
+    pub vrf: SeededVrf,
+    pub with_id: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3EcmpSpec {
+    pub unit: i32,
+    pub ecmp_id: EcmpGroupId,
+    pub with_id: bool,
+    pub paths: EcmpPaths,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3RouteSpec {
+    pub unit: i32,
+    pub vrf: SeededVrf,
+    pub prefix: RoutePrefix,
+    pub target: RouteTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3HostSpec {
+    pub unit: i32,
+    pub vrf: SeededVrf,
+    pub addr: IpAddr,
+    pub target: HostTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnetNetifSpec {
+    pub unit: i32,
+    pub id: i32,
+    pub name: String,
+    pub port: LogicalPort,
+    pub vlan: u16,
+    pub mac: UnicastMac,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnetFilterSpec {
+    pub unit: i32,
+    pub id: i32,
+    pub desc: String,
+    pub priority: i32,
+    pub ing_port: LogicalPort,
+    pub dest_netif_id: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldGroupSpec {
+    pub unit: i32,
+    pub group_id: FieldGroupId,
+    pub priority: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldEntrySpec {
+    pub unit: i32,
+    pub entry_id: i32,
+    pub priority: i32,
+    pub rule: FieldRule,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L2StationSpec {
+    pub unit: i32,
+    pub mac: UnicastMac,
+    pub vlan: u16,
+    pub vlan_mask: u16,
+    pub flags: u32,
+}
+
+pub trait DataplaneBackend {
+    fn init_asic(&mut self, unit: i32, config_file: &str) -> Result<(), SdkError>;
+    fn run_diag_cmd(&mut self, unit: i32, cmd: &str) -> Result<(), SdkError>;
+    fn rx_start(&mut self, unit: i32) -> Result<(), SdkError>;
+    fn switch_control_set(&mut self, unit: i32, ctrl: u32, arg: i32) -> Result<bool, SdkError>;
+    fn vlan_create(&mut self, unit: i32, vid: HwVlan) -> Result<(), SdkError>;
+    fn vlan_port_add(
+        &mut self,
+        unit: i32,
+        vid: HwVlan,
+        ports: &[PortOrCpu],
+        untagged_ports: &[PortOrCpu],
+    ) -> Result<(), SdkError>;
+    fn vlan_port_remove(&mut self, unit: i32, vid: HwVlan, ports: &[PortOrCpu]) -> Result<(), SdkError>;
+    fn vlan_control_vlan_set(
+        &mut self,
+        unit: i32,
+        vid: RifVlan,
+        vrf: SeededVrf,
+        ingress_if: RifId,
+    ) -> Result<(), SdkError>;
+    fn port_stp_set(&mut self, unit: i32, port: LogicalPort, state: i32) -> Result<(), SdkError>;
+    fn port_untagged_vlan_set(&mut self, unit: i32, port: LogicalPort, pvid: PortPvid) -> Result<(), SdkError>;
+    fn port_learn_set(&mut self, unit: i32, port: LogicalPort, flags: u32) -> Result<(), SdkError>;
+    fn port_flood_block_set(
+        &mut self,
+        unit: i32,
+        ing_port: LogicalPort,
+        egr_port: LogicalPort,
+        flags: u32,
+    ) -> Result<(), SdkError>;
+    fn port_vlan_translate_enable(
+        &mut self,
+        unit: i32,
+        port: LogicalPort,
+        port_group_id: VtPortGroupId,
+    ) -> Result<(), SdkError>;
+    fn knet_vlan_xlate_set(&mut self, ifname: &str, mapping: KnetVlanMapping) -> Result<(), SdkError>;
+    fn l2_station_add(&mut self, spec: &L2StationSpec) -> Result<i32, SdkError>;
+    fn l2_addr_port_get(
+        &mut self,
+        unit: i32,
+        mac: UnicastMac,
+        vid: BridgeVid,
+    ) -> Result<Option<LogicalPort>, SdkError>;
+    fn vlan_translate_add(&mut self, spec: &VlanTranslateSpec) -> Result<(), SdkError>;
+    fn l3_intf_create(&mut self, spec: &L3IntfSpec) -> Result<RifId, SdkError>;
+    fn l3_ingress_create(&mut self, spec: &L3IngressSpec) -> Result<RifId, SdkError>;
+    fn l3_egress_create(&mut self, unit: i32, spec: &CreatableEgress) -> Result<i32, SdkError>;
+    fn l3_egress_ecmp_create(&mut self, spec: &L3EcmpSpec) -> Result<EcmpGroupId, SdkError>;
+    fn l3_route_add(&mut self, spec: &L3RouteSpec) -> Result<(), SdkError>;
+    fn l3_route_delete(&mut self, unit: i32, route: DeletableRoute) -> Result<(), SdkError>;
+    fn l3_host_add(&mut self, spec: &L3HostSpec) -> Result<(), SdkError>;
+    fn l3_host_delete(&mut self, unit: i32, vrf: SeededVrf, addr: IpAddr) -> Result<(), SdkError>;
+    fn knet_netif_create(&mut self, spec: &KnetNetifSpec) -> Result<i32, SdkError>;
+    fn knet_filter_create(&mut self, spec: &KnetFilterSpec) -> Result<i32, SdkError>;
+    fn knet_sflow_filter_create(&mut self, unit: i32, priority: i32) -> Result<i32, SdkError>;
+    fn register_sflow_rx(
+        &mut self,
+        unit: i32,
+        sender: mpsc::SyncSender<RawSampledPacket>,
+    ) -> Result<(), SdkError>;
+    fn field_group_create(&mut self, spec: &FieldGroupSpec) -> Result<FieldGroupId, SdkError>;
+    fn field_entry_create_and_install(&mut self, spec: &FieldEntrySpec) -> Result<i32, SdkError>;
+    fn port_enable_set(&mut self, unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError>;
+    fn stat_get(&mut self, unit: i32, port: LogicalPort, stat_id: u32) -> Result<u64, SdkError>;
+    fn port_speed_mbps(&mut self, unit: i32, port: LogicalPort) -> Result<u32, SdkError>;
+    fn port_link_up(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError>;
+    fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError>;
+    fn sync_linkscan_ports(&mut self, unit: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError>;
+    fn stat_sync(&mut self) -> Result<(), SdkError>;
+    fn set_port_sflow(&mut self, port: LogicalPort, ingress_rate: i32) -> Result<(), SdkError>;
+}
+
+#[cfg(feature = "openbcm")]
+pub struct BcmBackend;
+
+#[cfg(feature = "openbcm")]
+impl BcmBackend {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn symbol_table() -> Vec<(&'static str, usize)> {
+        vec![
+            ("sal_config_file_set", ffi::sal_config_file_set as *const () as usize),
+            ("sal_core_init", ffi::sal_core_init as *const () as usize),
+            ("sal_appl_init", ffi::sal_appl_init as *const () as usize),
+            ("linux_bde_create", ffi::linux_bde_create as *const () as usize),
+            ("sysconf_init", ffi::sysconf_init as *const () as usize),
+            ("sysconf_probe", ffi::sysconf_probe as *const () as usize),
+            ("sysconf_attach", ffi::sysconf_attach as *const () as usize),
+            ("diag_init", diag_init as *const () as usize),
+            ("cmdlist_init", cmdlist_init as *const () as usize),
+            ("system_init", system_init as *const () as usize),
+            ("sh_process_command", ffi::sh_process_command as *const () as usize),
+            ("bcm_rx_active", ffi::bcm_rx_active as *const () as usize),
+            ("bcm_rx_start", ffi::bcm_rx_start as *const () as usize),
+            ("bcm_rx_queue_channel_set", ffi::bcm_rx_queue_channel_set as *const () as usize),
+            ("bcm_switch_control_set", ffi::bcm_switch_control_set as *const () as usize),
+            ("bcm_vlan_create", ffi::bcm_vlan_create as *const () as usize),
+            ("bcm_vlan_port_add", ffi::bcm_vlan_port_add as *const () as usize),
+            ("bcm_vlan_port_remove", ffi::bcm_vlan_port_remove as *const () as usize),
+            ("bcm_vlan_control_vlan_selective_set", ffi::bcm_vlan_control_vlan_selective_set as *const () as usize),
+            ("bcm_vlan_control_port_set", ffi::bcm_vlan_control_port_set as *const () as usize),
+            ("bcm_port_gport_get", ffi::bcm_port_gport_get as *const () as usize),
+            ("bcm_port_class_set", ffi::bcm_port_class_set as *const () as usize),
+            ("bcm_port_stp_set", ffi::bcm_port_stp_set as *const () as usize),
+            ("bcm_port_untagged_vlan_set", ffi::bcm_port_untagged_vlan_set as *const () as usize),
+            ("bcm_port_learn_set", ffi::bcm_port_learn_set as *const () as usize),
+            ("bcm_port_flood_block_set", ffi::bcm_port_flood_block_set as *const () as usize),
+            ("bcm_port_link_status_get", ffi::bcm_port_link_status_get as *const () as usize),
+            ("bcm_l2_station_add", ffi::bcm_l2_station_add as *const () as usize),
+            ("bcm_l2_addr_get", ffi::bcm_l2_addr_get as *const () as usize),
+            ("bcm_vlan_translate_add", ffi::bcm_vlan_translate_add as *const () as usize),
+            ("bcm_vlan_translate_action_add", ffi::bcm_vlan_translate_action_add as *const () as usize),
+            ("bcm_vlan_translate_egress_action_add", ffi::bcm_vlan_translate_egress_action_add as *const () as usize),
+            ("bcm_l3_intf_create", ffi::bcm_l3_intf_create as *const () as usize),
+            ("bcm_l3_ingress_create", ffi::bcm_l3_ingress_create as *const () as usize),
+            ("bcm_l3_egress_create", ffi::bcm_l3_egress_create as *const () as usize),
+            ("bcm_l3_egress_ecmp_create", ffi::bcm_l3_egress_ecmp_create as *const () as usize),
+            ("bcm_l3_route_add", ffi::bcm_l3_route_add as *const () as usize),
+            ("bcm_l3_route_delete", ffi::bcm_l3_route_delete as *const () as usize),
+            ("bcm_l3_host_add", ffi::bcm_l3_host_add as *const () as usize),
+            ("bcm_l3_host_delete", ffi::bcm_l3_host_delete as *const () as usize),
+            ("bcm_knet_netif_create", ffi::bcm_knet_netif_create as *const () as usize),
+            ("bcm_knet_netif_traverse", bcm_knet_netif_traverse as *const () as usize),
+            ("bcm_knet_netif_destroy", bcm_knet_netif_destroy as *const () as usize),
+            ("bcm_knet_filter_create", ffi::bcm_knet_filter_create as *const () as usize),
+            ("bcm_knet_filter_traverse", bcm_knet_filter_traverse as *const () as usize),
+            ("bcm_knet_filter_destroy", bcm_knet_filter_destroy as *const () as usize),
+            ("bcm_rx_register", bcm_rx_register as *const () as usize),
+            ("bcm_port_speed_get", bcm_port_speed_get as *const () as usize),
+            ("bcm_field_group_config_create", ffi::bcm_field_group_config_create as *const () as usize),
+            ("bcm_field_entry_create", ffi::bcm_field_entry_create as *const () as usize),
+            ("bcm_field_entry_prio_set", ffi::bcm_field_entry_prio_set as *const () as usize),
+            ("bcm_field_qualify_InPort", ffi::bcm_field_qualify_InPort as *const () as usize),
+            ("bcm_port_enable_set", ffi::bcm_port_enable_set as *const () as usize),
+            ("bcm_stat_get", ffi::bcm_stat_get as *const () as usize),
+            ("bcm_linkscan_enable_set", bcm_linkscan_enable_set as *const () as usize),
+            ("bcm_linkscan_register", bcm_linkscan_register as *const () as usize),
+            ("bcm_stat_sync", bcm_stat_sync as *const () as usize),
+            ("bcm_port_sample_rate_set", bcm_port_sample_rate_set as *const () as usize),
+            ("soc_knet_config", soc_knet_config as *const () as usize),
+            ("bcm_knet_kcom_open", bcm_knet_kcom_open as *const () as usize),
+            ("bcm_knet_kcom_close", bcm_knet_kcom_close as *const () as usize),
+            ("bcm_knet_kcom_msg_send", bcm_knet_kcom_msg_send as *const () as usize),
+            ("bcm_knet_kcom_msg_recv", bcm_knet_kcom_msg_recv as *const () as usize),
+            ("bde_irq_mask_set", bde_irq_mask_set as *const () as usize),
+            ("bde_hw_unit_get", bde_hw_unit_get as *const () as usize),
+        ]
+    }
+}
+
+fn ipv4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else if prefix_len >= 32 {
+        0xffff_ffff
+    } else {
+        (!0u32) << (32 - prefix_len)
+    }
+}
+
+fn ipv6_mask(prefix_len: u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut rem = prefix_len.min(128);
+    for byte in &mut out {
+        if rem >= 8 {
+            *byte = 0xff;
+            rem -= 8;
+        } else if rem > 0 {
+            *byte = 0xffu8 << (8 - rem);
+            rem = 0;
+        }
+    }
+    out
+}
+
+#[cfg(feature = "openbcm")]
+fn build_pbmp(ports: &[PortOrCpu]) -> ffi::bcm_pbmp_t {
+    let mut pbmp = unsafe { MaybeUninit::<ffi::bcm_pbmp_t>::zeroed().assume_init() };
+    let word_bits = std::mem::size_of_val(&pbmp.pbits[0]) * 8;
+    for &p in ports {
+        let raw = p.as_raw();
+        let idx = (raw as usize) / word_bits;
+        let bit = (raw as usize) % word_bits;
+        if idx < pbmp.pbits.len() {
+            pbmp.pbits[idx] |= 1u32 << bit;
+        }
+    }
+    pbmp
+}
+
+#[cfg(feature = "openbcm")]
+fn qset_add(qset: &mut ffi::bcm_field_qset_t, q: u32) {
+    let word_bits = std::mem::size_of_val(&qset.w[0]) * 8;
+    let idx = (q as usize) / word_bits;
+    let bit = (q as usize) % word_bits;
+    if idx < qset.w.len() {
+        qset.w[idx] |= 1u32 << bit;
+    }
+}
+
+#[cfg(feature = "openbcm")]
+fn aset_add(aset: &mut ffi::bcm_field_aset_t, a: u32) {
+    let word_bits = std::mem::size_of_val(&aset.w[0]) * 8;
+    let idx = (a as usize) / word_bits;
+    let bit = (a as usize) % word_bits;
+    if idx < aset.w.len() {
+        aset.w[idx] |= 1u32 << bit;
+    }
+}
+
+#[cfg(feature = "openbcm")]
+impl DataplaneBackend for BcmBackend {
+    fn init_asic(&mut self, unit: i32, config_file: &str) -> Result<(), SdkError> {
+        let c_cfg = CString::new(config_file).map_err(|_| SdkError::new("sal_config_file_set", -4, "interior NUL"))?;
+        let c_tmp = CString::new("/tmp/config.bcm.tmp").unwrap();
+        unsafe {
+            let rv = ffi::sal_config_file_set(c_cfg.as_ptr(), c_tmp.as_ptr());
+            if rv < 0 {
+                return Err(SdkError::new("sal_config_file_set", rv, config_file));
+            }
+            let rv = ffi::sal_core_init();
+            if rv < 0 {
+                return Err(SdkError::new("sal_core_init", rv, ""));
+            }
+            let rv = ffi::sal_appl_init();
+            if rv < 0 {
+                return Err(SdkError::new("sal_appl_init", rv, ""));
+            }
+            let mut knet_vect = soc_knet_vectors_t {
+                kcom: kcom_chan_t {
+                    open: bcm_knet_kcom_open,
+                    close: bcm_knet_kcom_close,
+                    send: bcm_knet_kcom_msg_send,
+                    recv: bcm_knet_kcom_msg_recv,
+                },
+                irq_mask_set: bde_irq_mask_set,
+                hw_unit_get: bde_hw_unit_get,
+            };
+            let rv = soc_knet_config(&mut knet_vect);
+            if rv < 0 {
+                return Err(SdkError::new("soc_knet_config", rv, ""));
+            }
+            let rv = bde_create();
+            if rv < 0 {
+                return Err(SdkError::new("linux_bde_create", rv, ""));
+            }
+            let rv = ffi::sysconf_init();
+            if rv < 0 {
+                return Err(SdkError::new("sysconf_init", rv, ""));
+            }
+            let rv = ffi::sysconf_probe();
+            if rv < 0 {
+                return Err(SdkError::new("sysconf_probe", rv, ""));
+            }
+            let rv = ffi::sysconf_attach(unit);
+            if rv < 0 {
+                return Err(SdkError::new("sysconf_attach", rv, format!("unit {}", unit)));
+            }
+            diag_init();
+            cmdlist_init();
+            let rv = system_init(unit);
+            if rv < 0 {
+                return Err(SdkError::new("system_init", rv, format!("unit {}", unit)));
+            }
+            let mut stale_filters: Vec<c_int> = Vec::new();
+            let ftrav_rv = bcm_knet_filter_traverse(
+                unit,
+                Some(collect_knet_filter_id),
+                &mut stale_filters as *mut Vec<c_int> as *mut c_void,
+            );
+            if ftrav_rv == 0 && !stale_filters.is_empty() {
+                let mut fpurged = 0usize;
+                for &fid in &stale_filters {
+                    if bcm_knet_filter_destroy(unit, fid) == 0 {
+                        fpurged += 1;
+                    }
+                }
+                if fpurged > 0 {
+                    eprintln!("INFO: purged {} stale KNET filter(s) on unit {}", fpurged, unit);
+                }
+            }
+            let mut stale_netifs: Vec<c_int> = Vec::new();
+            let trav_rv = bcm_knet_netif_traverse(
+                unit,
+                Some(collect_knet_netif_id),
+                &mut stale_netifs as *mut Vec<c_int> as *mut c_void,
+            );
+            if trav_rv != 0 {
+                eprintln!("WARN: bcm_knet_netif_traverse(unit={}) returned {}", unit, trav_rv);
+            } else if !stale_netifs.is_empty() {
+                let mut purged = 0usize;
+                for &nid in &stale_netifs {
+                    let drv = bcm_knet_netif_destroy(unit, nid);
+                    if drv != 0 {
+                        eprintln!("WARN: bcm_knet_netif_destroy(unit={}, id={}) returned {}", unit, nid, drv);
+                    } else {
+                        purged += 1;
+                    }
+                }
+                if purged > 0 {
+                    eprintln!("INFO: purged {} stale KNET netif(s) on unit {} ({:?})", purged, unit, stale_netifs);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_diag_cmd(&mut self, unit: i32, cmd: &str) -> Result<(), SdkError> {
+        let mut buf = cmd.as_bytes().to_vec();
+        buf.push(0);
+        let rv = unsafe { ffi::sh_process_command(unit, buf.as_mut_ptr() as *mut c_char) };
+        if rv < 0 {
+            return Err(SdkError::new("sh_process_command", rv, cmd));
+        }
+        Ok(())
+    }
+
+    fn rx_start(&mut self, unit: i32) -> Result<(), SdkError> {
+        unsafe {
+            let rv = ffi::bcm_rx_queue_channel_set(unit, -1, 1);
+            if rv < 0 && rv != BCM_E_UNAVAIL {
+                return Err(SdkError::new("bcm_rx_queue_channel_set", rv, "chan=1"));
+            }
+            if ffi::bcm_rx_active(unit) == 0 {
+                let rv = ffi::bcm_rx_start(unit, std::ptr::null_mut());
+                if rv < 0 && rv != BCM_E_BUSY {
+                    return Err(SdkError::new("bcm_rx_start", rv, format!("unit={}", unit)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn switch_control_set(&mut self, unit: i32, ctrl: u32, arg: i32) -> Result<bool, SdkError> {
+        let rv = unsafe { ffi::bcm_switch_control_set(unit, ctrl, arg) };
+        if rv == BCM_E_UNAVAIL {
+            return Ok(false);
+        }
+        if rv < 0 {
+            return Err(SdkError::new("bcm_switch_control_set", rv, format!("ctrl={} arg={}", ctrl, arg)));
+        }
+        Ok(true)
+    }
+
+    fn vlan_create(&mut self, unit: i32, vid: HwVlan) -> Result<(), SdkError> {
+        let raw = vid.as_u16();
+        let rv = unsafe { ffi::bcm_vlan_create(unit, raw) };
+        if rv < 0 && rv != BCM_E_EXISTS {
+            return Err(SdkError::new("bcm_vlan_create", rv, format!("vid={}", raw)));
+        }
+        Ok(())
+    }
+
+    fn vlan_port_add(
+        &mut self,
+        unit: i32,
+        vid: HwVlan,
+        ports: &[PortOrCpu],
+        untagged_ports: &[PortOrCpu],
+    ) -> Result<(), SdkError> {
+        let raw = vid.as_u16();
+        let pbmp = build_pbmp(ports);
+        let ubmp = build_pbmp(untagged_ports);
+        let rv = unsafe { ffi::bcm_vlan_port_add(unit, raw, pbmp, ubmp) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_vlan_port_add", rv, format!("vid={}", raw)));
+        }
+        Ok(())
+    }
+
+    fn vlan_port_remove(&mut self, unit: i32, vid: HwVlan, ports: &[PortOrCpu]) -> Result<(), SdkError> {
+        let raw = vid.as_u16();
+        let pbmp = build_pbmp(ports);
+        let rv = unsafe { ffi::bcm_vlan_port_remove(unit, raw, pbmp) };
+        if rv < 0 && rv != BCM_E_NOT_FOUND {
+            return Err(SdkError::new("bcm_vlan_port_remove", rv, format!("vid={}", raw)));
+        }
+        Ok(())
+    }
+
+    fn vlan_control_vlan_set(
+        &mut self,
+        unit: i32,
+        vid: RifVlan,
+        vrf: SeededVrf,
+        ingress_if: RifId,
+    ) -> Result<(), SdkError> {
+        unsafe {
+            let mut ctrl = MaybeUninit::<ffi::bcm_vlan_control_vlan_t>::zeroed();
+            ffi::bcm_vlan_control_vlan_t_init(ctrl.as_mut_ptr());
+            let mut ctrl = ctrl.assume_init();
+            ctrl.vrf = vrf.as_raw();
+            ctrl.ingress_if = ingress_if.as_raw();
+            let mask = ffi::BCM_VLAN_CONTROL_VLAN_VRF_MASK | ffi::BCM_VLAN_CONTROL_VLAN_INGRESS_IF_MASK;
+            let rv = ffi::bcm_vlan_control_vlan_selective_set(unit, vid.as_u16(), mask, &mut ctrl);
+            if rv < 0 {
+                return Err(SdkError::new(
+                    "bcm_vlan_control_vlan_selective_set",
+                    rv,
+                    format!("vid={} vrf={} iif={}", vid.as_u16(), vrf.as_raw(), ingress_if.as_raw()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn port_stp_set(&mut self, unit: i32, port: LogicalPort, state: i32) -> Result<(), SdkError> {
+        let rv = unsafe { ffi::bcm_port_stp_set(unit, port.as_raw(), state) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_stp_set", rv, format!("port={} state={}", port, state)));
+        }
+        Ok(())
+    }
+
+    fn port_untagged_vlan_set(&mut self, unit: i32, port: LogicalPort, pvid: PortPvid) -> Result<(), SdkError> {
+        let rv = unsafe { ffi::bcm_port_untagged_vlan_set(unit, port.as_raw(), pvid.as_u16()) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_port_untagged_vlan_set",
+                rv,
+                format!("port={} vid={}", port, pvid.as_u16()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn port_learn_set(&mut self, unit: i32, port: LogicalPort, flags: u32) -> Result<(), SdkError> {
+        let rv = unsafe { ffi::bcm_port_learn_set(unit, port.as_raw(), flags) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_learn_set", rv, format!("port={} flags=0x{:x}", port, flags)));
+        }
+        Ok(())
+    }
+
+    fn port_flood_block_set(
+        &mut self,
+        unit: i32,
+        ing_port: LogicalPort,
+        egr_port: LogicalPort,
+        flags: u32,
+    ) -> Result<(), SdkError> {
+        let rv = unsafe { ffi::bcm_port_flood_block_set(unit, ing_port.as_raw(), egr_port.as_raw(), flags) };
+        if rv < 0 && rv != BCM_E_UNAVAIL {
+            return Err(SdkError::new("bcm_port_flood_block_set", rv, format!("{}->{}", ing_port, egr_port)));
+        }
+        Ok(())
+    }
+
+    fn port_vlan_translate_enable(
+        &mut self,
+        unit: i32,
+        port: LogicalPort,
+        port_group_id: VtPortGroupId,
+    ) -> Result<(), SdkError> {
+        let lp = port.as_raw();
+        unsafe {
+            let rv = ffi::bcm_vlan_control_port_set(
+                unit,
+                lp,
+                ffi::bcm_vlan_control_port_e_bcmVlanTranslateIngressEnable,
+                1,
+            );
+            if rv < 0 {
+                return Err(SdkError::new("bcm_vlan_control_port_set", rv, format!("ing_enable port={}", port)));
+            }
+            let rv = ffi::bcm_vlan_control_port_set(
+                unit,
+                lp,
+                ffi::bcm_vlan_control_port_e_bcmVlanTranslateEgressEnable,
+                1,
+            );
+            if rv < 0 && rv != BCM_E_UNAVAIL {
+                return Err(SdkError::new("bcm_vlan_control_port_set", rv, format!("egr_enable port={}", port)));
+            }
+            let rv = ffi::bcm_vlan_control_port_set(
+                unit,
+                lp,
+                ffi::bcm_vlan_control_port_e_bcmVlanPortTranslateKeyFirst,
+                ffi::bcm_vlan_translate_key_e_bcmVlanTranslateKeyPortOuter as c_int,
+            );
+            if rv < 0 {
+                return Err(SdkError::new("bcm_vlan_control_port_set", rv, format!("key_first port={}", port)));
+            }
+            let rv = ffi::bcm_vlan_control_port_set(
+                unit,
+                lp,
+                ffi::bcm_vlan_control_port_e_bcmVlanPortTranslateKeySecond,
+                ffi::bcm_vlan_translate_key_e_bcmVlanTranslateKeyPortDouble as c_int,
+            );
+            if rv < 0 {
+                return Err(SdkError::new("bcm_vlan_control_port_set", rv, format!("key_second port={}", port)));
+            }
+            let rv = ffi::bcm_port_class_set(
+                unit,
+                lp,
+                ffi::bcm_port_class_e_bcmPortClassVlanTranslateEgress,
+                port_group_id.as_u32(),
+            );
+            if rv < 0 {
+                return Err(SdkError::new(
+                    "bcm_port_class_set",
+                    rv,
+                    format!("port={} group={}", port, port_group_id.as_u32()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn knet_vlan_xlate_set(&mut self, ifname: &str, mapping: KnetVlanMapping) -> Result<(), SdkError> {
+        let path = std::path::Path::new("/proc/bcm/knet/vlan_xlate");
+        if path.exists() {
+            let line = format!("add {} {} {}
+", ifname, mapping.internal_vid(), mapping.external_vid());
+            if let Err(e) = std::fs::write(path, line.as_bytes()) {
+                eprintln!(
+                    "WARN: write /proc/bcm/knet/vlan_xlate ({} {}->{}): {}",
+                    ifname,
+                    mapping.internal_vid(),
+                    mapping.external_vid(),
+                    e
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn l2_station_add(&mut self, spec: &L2StationSpec) -> Result<i32, SdkError> {
+        unsafe {
+            let mut st = MaybeUninit::<ffi::bcm_l2_station_t>::zeroed();
+            ffi::bcm_l2_station_t_init(st.as_mut_ptr());
+            let mut st = st.assume_init();
+            st.flags = spec.flags;
+            st.dst_mac = spec.mac.as_bytes();
+            st.dst_mac_mask = [0xff; 6];
+            st.vlan = spec.vlan;
+            st.vlan_mask = spec.vlan_mask;
+            let mut sid: c_int = -1;
+            let rv = ffi::bcm_l2_station_add(spec.unit, &mut sid, &mut st);
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new("bcm_l2_station_add", rv, format!("vid={}", spec.vlan)));
+            }
+            Ok(sid)
+        }
+    }
+
+    fn l2_addr_port_get(
+        &mut self,
+        unit: i32,
+        mac: UnicastMac,
+        vid: BridgeVid,
+    ) -> Result<Option<LogicalPort>, SdkError> {
+        unsafe {
+            let mut raw_mac = mac.as_bytes();
+            let mut l2addr = MaybeUninit::<ffi::bcm_l2_addr_t>::zeroed().assume_init();
+            let rv = ffi::bcm_l2_addr_get(unit, raw_mac.as_mut_ptr(), vid.as_u16(), &mut l2addr);
+            if rv == BCM_E_NOT_FOUND {
+                return Ok(None);
+            }
+            if rv < 0 {
+                return Err(SdkError::new("bcm_l2_addr_get", rv, format!("vid={}", vid.as_u16())));
+            }
+            Ok(LogicalPort::try_new(l2addr.port).ok())
+        }
+    }
+
+    fn vlan_translate_add(&mut self, spec: &VlanTranslateSpec) -> Result<(), SdkError> {
+        unsafe {
+            let mut gport: ffi::bcm_gport_t = 0;
+            let rv = ffi::bcm_port_gport_get(spec.unit, spec.logical_port.as_raw(), &mut gport);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_port_gport_get", rv, format!("port={}", spec.logical_port)));
+            }
+            let mut ing_act = MaybeUninit::<ffi::bcm_vlan_action_set_t>::zeroed();
+            ffi::bcm_vlan_action_set_t_init(ing_act.as_mut_ptr());
+            let mut ing_act = ing_act.assume_init();
+            ing_act.ot_outer = ffi::bcm_vlan_action_e_bcmVlanActionReplace;
+            ing_act.dt_outer = ffi::bcm_vlan_action_e_bcmVlanActionReplace;
+            ing_act.new_outer_vlan = spec.internal_vid.as_u16();
+            let rv = ffi::bcm_vlan_translate_action_add(
+                spec.unit,
+                gport,
+                ffi::bcm_vlan_translate_key_e_bcmVlanTranslateKeyPortOuter,
+                spec.outer_vid.as_u16(),
+                0,
+                &mut ing_act,
+            );
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new(
+                    "bcm_vlan_translate_action_add",
+                    rv,
+                    format!("port={} {}->{}", spec.logical_port, spec.outer_vid.as_u16(), spec.internal_vid.as_u16()),
+                ));
+            }
+            let mut egr_act = MaybeUninit::<ffi::bcm_vlan_action_set_t>::zeroed();
+            ffi::bcm_vlan_action_set_t_init(egr_act.as_mut_ptr());
+            let mut egr_act = egr_act.assume_init();
+            egr_act.ot_outer = ffi::bcm_vlan_action_e_bcmVlanActionReplace;
+            egr_act.dt_outer = ffi::bcm_vlan_action_e_bcmVlanActionReplace;
+            egr_act.new_outer_vlan = spec.outer_vid.as_u16();
+            let rv = ffi::bcm_vlan_translate_egress_action_add(
+                spec.unit,
+                spec.port_group_id.as_raw(),
+                spec.internal_vid.as_u16(),
+                0,
+                &mut egr_act,
+            );
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new(
+                    "bcm_vlan_translate_egress_action_add",
+                    rv,
+                    format!(
+                        "group={} {}->{}",
+                        spec.port_group_id.as_u32(),
+                        spec.internal_vid.as_u16(),
+                        spec.outer_vid.as_u16()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn l3_intf_create(&mut self, spec: &L3IntfSpec) -> Result<RifId, SdkError> {
+        unsafe {
+            let mut intf = MaybeUninit::<ffi::bcm_l3_intf_t>::zeroed();
+            ffi::bcm_l3_intf_t_init(intf.as_mut_ptr());
+            let mut intf = intf.assume_init();
+            if spec.with_id {
+                intf.l3a_flags |= ffi::BCM_L3_WITH_ID | ffi::BCM_L3_REPLACE;
+                intf.l3a_intf_id = spec.intf_id.as_raw();
+            }
+            intf.l3a_vid = spec.vid.as_u16();
+            intf.l3a_vrf = spec.vrf.as_raw();
+            intf.l3a_mac_addr = spec.mac.as_bytes();
+            intf.l3a_mtu = spec.mtu;
+            let rv = ffi::bcm_l3_intf_create(spec.unit, &mut intf);
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new(
+                    "bcm_l3_intf_create",
+                    rv,
+                    format!("id={} vid={} vrf={}", spec.intf_id.as_raw(), spec.vid.as_u16(), spec.vrf.as_raw()),
+                ));
+            }
+            RifId::try_new(intf.l3a_intf_id).map_err(|e| SdkError::new("bcm_l3_intf_create", -4, e))
+        }
+    }
+
+    fn l3_ingress_create(&mut self, spec: &L3IngressSpec) -> Result<RifId, SdkError> {
+        unsafe {
+            let mut ing = MaybeUninit::<ffi::bcm_l3_ingress_t>::zeroed();
+            ffi::bcm_l3_ingress_t_init(ing.as_mut_ptr());
+            let mut ing = ing.assume_init();
+            if spec.with_id {
+                ing.flags |= ffi::BCM_L3_INGRESS_WITH_ID | ffi::BCM_L3_INGRESS_REPLACE;
+            }
+            ing.vrf = spec.vrf.as_raw();
+            if spec.vrf.as_raw() == 0 {
+                ing.flags |= ffi::BCM_L3_INGRESS_GLOBAL_ROUTE;
+            }
+            let mut id = spec.ingress_intf_id.as_raw();
+            let rv = ffi::bcm_l3_ingress_create(spec.unit, &mut ing, &mut id);
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new("bcm_l3_ingress_create", rv, format!("id={} vrf={}", id, spec.vrf.as_raw())));
+            }
+            RifId::try_new(id).map_err(|e| SdkError::new("bcm_l3_ingress_create", -4, e))
+        }
+    }
+
+    fn l3_egress_create(&mut self, unit: i32, spec: &CreatableEgress) -> Result<i32, SdkError> {
+        unsafe {
+            let mut egr = MaybeUninit::<ffi::bcm_l3_egress_t>::zeroed();
+            ffi::bcm_l3_egress_t_init(egr.as_mut_ptr());
+            let mut egr = egr.assume_init();
+            let (mut id, create_flags) = match spec {
+                CreatableEgress::LocalCpuTrap => {
+                    egr.flags = ffi::BCM_L3_L2TOCPU;
+                    egr.intf = ffi::BCM_IF_INVALID;
+                    egr.port = 0;
+                    egr.vlan = TrapVid::VID;
+                    (StaticTrapId::LocalCpu.as_raw(), ffi::BCM_L3_WITH_ID | ffi::BCM_L3_REPLACE)
+                }
+                CreatableEgress::SubnetArpTrap => {
+                    egr.flags = ffi::BCM_L3_L2TOCPU;
+                    egr.intf = ffi::BCM_IF_INVALID;
+                    egr.port = 0;
+                    egr.vlan = TrapVid::VID;
+                    (StaticTrapId::SubnetArp.as_raw(), ffi::BCM_L3_WITH_ID | ffi::BCM_L3_REPLACE)
+                }
+                CreatableEgress::Dynamic {
+                    id,
+                    replace: _,
+                    rif,
+                    port,
+                    vlan,
+                    mac,
+                    class_id,
+                } => {
+                    egr.intf = rif.as_raw();
+                    egr.port = port.as_raw();
+                    egr.vlan = vlan.as_u16();
+                    egr.mac_addr = mac.as_bytes();
+                    egr.intf_class = *class_id;
+                    (id.as_raw(), ffi::BCM_L3_WITH_ID | ffi::BCM_L3_REPLACE)
+                }
+            };
+            let rv = ffi::bcm_l3_egress_create(unit, create_flags, &mut egr, &mut id);
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new("bcm_l3_egress_create", rv, format!("id={}", spec.raw_id())));
+            }
+            Ok(id)
+        }
+    }
+
+    fn l3_egress_ecmp_create(&mut self, spec: &L3EcmpSpec) -> Result<EcmpGroupId, SdkError> {
+        unsafe {
+            let mut ecmp = MaybeUninit::<ffi::bcm_l3_egress_ecmp_t>::zeroed();
+            ffi::bcm_l3_egress_ecmp_t_init(ecmp.as_mut_ptr());
+            let mut ecmp = ecmp.assume_init();
+            if spec.with_id {
+                ecmp.flags |= ffi::BCM_L3_WITH_ID;
+                ecmp.ecmp_intf = spec.ecmp_id.as_raw();
+            }
+            let mut paths = spec.paths.to_raw_vec();
+            ecmp.max_paths = paths.len() as c_int;
+            let mut rv = ffi::bcm_l3_egress_ecmp_create(
+                spec.unit,
+                &mut ecmp,
+                paths.len() as c_int,
+                paths.as_mut_ptr(),
+            );
+            if rv == BCM_E_EXISTS && spec.with_id {
+                ecmp.flags |= ffi::BCM_L3_REPLACE;
+                rv = ffi::bcm_l3_egress_ecmp_create(
+                    spec.unit,
+                    &mut ecmp,
+                    paths.len() as c_int,
+                    paths.as_mut_ptr(),
+                );
+            }
+            if rv < 0 {
+                return Err(SdkError::new("bcm_l3_egress_ecmp_create", rv, format!("id={}", spec.ecmp_id.as_raw())));
+            }
+            EcmpGroupId::try_new(ecmp.ecmp_intf).map_err(|e| SdkError::new("bcm_l3_egress_ecmp_create", -4, e))
+        }
+    }
+
+    fn l3_route_add(&mut self, spec: &L3RouteSpec) -> Result<(), SdkError> {
+        unsafe {
+            let mut route = MaybeUninit::<ffi::bcm_l3_route_t>::zeroed();
+            ffi::bcm_l3_route_t_init(route.as_mut_ptr());
+            let mut route = route.assume_init();
+            route.l3a_flags |= ffi::BCM_L3_REPLACE;
+            route.l3a_vrf = spec.vrf.as_raw();
+            match spec.target {
+                RouteTarget::Trap(StaticTrapId::Discard) => {
+                    const BCM_GPORT_BLACK_HOLE: i32 = (4u32 << 26) as i32;
+                    route.l3a_port_tgid = BCM_GPORT_BLACK_HOLE;
+                    route.l3a_flags |= ffi::BCM_L3_DST_DISCARD;
+                }
+                RouteTarget::Trap(other) => {
+                    route.l3a_intf = other.as_raw();
+                }
+                RouteTarget::Nexthop(eid) => {
+                    route.l3a_intf = eid.as_raw();
+                }
+                RouteTarget::Ecmp(ecmp_id) => {
+                    route.l3a_intf = ecmp_id.as_raw();
+                    route.l3a_flags |= ffi::BCM_L3_MULTIPATH;
+                }
+            }
+            match spec.prefix {
+                RoutePrefix::DefaultV4 => {
+                    route.l3a_subnet = 0;
+                    route.l3a_ip_mask = 0;
+                }
+                RoutePrefix::DefaultV6 => {
+                    route.l3a_flags |= ffi::BCM_L3_IP6;
+                    route.l3a_ip6_net = [0; 16];
+                    route.l3a_ip6_mask = [0; 16];
+                }
+                RoutePrefix::Specific(SpecificPrefix::V4 { addr, prefix_len }) => {
+                    route.l3a_subnet = u32::from(addr);
+                    route.l3a_ip_mask = ipv4_mask(prefix_len.get());
+                }
+                RoutePrefix::Specific(SpecificPrefix::V6 { addr, prefix_len }) => {
+                    route.l3a_flags |= ffi::BCM_L3_IP6;
+                    route.l3a_ip6_net = addr.octets();
+                    route.l3a_ip6_mask = ipv6_mask(prefix_len.get());
+                }
+            }
+            let rv = ffi::bcm_l3_route_add(spec.unit, &mut route);
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new(
+                    "bcm_l3_route_add",
+                    rv,
+                    format!("vrf={} target={:?} prefix={:?}", spec.vrf.as_raw(), spec.target, spec.prefix),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn l3_route_delete(&mut self, unit: i32, del: DeletableRoute) -> Result<(), SdkError> {
+        unsafe {
+            let mut route = MaybeUninit::<ffi::bcm_l3_route_t>::zeroed();
+            ffi::bcm_l3_route_t_init(route.as_mut_ptr());
+            let mut route = route.assume_init();
+            route.l3a_vrf = del.vrf_raw();
+            match del.prefix() {
+                RoutePrefix::DefaultV4 => {
+                    route.l3a_subnet = 0;
+                    route.l3a_ip_mask = 0;
+                }
+                RoutePrefix::DefaultV6 => {
+                    route.l3a_flags |= ffi::BCM_L3_IP6;
+                    route.l3a_ip6_net = [0; 16];
+                    route.l3a_ip6_mask = [0; 16];
+                }
+                RoutePrefix::Specific(SpecificPrefix::V4 { addr, prefix_len }) => {
+                    route.l3a_subnet = u32::from(addr);
+                    route.l3a_ip_mask = ipv4_mask(prefix_len.get());
+                }
+                RoutePrefix::Specific(SpecificPrefix::V6 { addr, prefix_len }) => {
+                    route.l3a_flags |= ffi::BCM_L3_IP6;
+                    route.l3a_ip6_net = addr.octets();
+                    route.l3a_ip6_mask = ipv6_mask(prefix_len.get());
+                }
+            }
+            let rv = ffi::bcm_l3_route_delete(unit, &mut route);
+            if rv < 0 && rv != BCM_E_NOT_FOUND {
+                return Err(SdkError::new(
+                    "bcm_l3_route_delete",
+                    rv,
+                    format!("vrf={} prefix={:?}", del.vrf_raw(), del.prefix()),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn l3_host_add(&mut self, spec: &L3HostSpec) -> Result<(), SdkError> {
+        unsafe {
+            let mut host = MaybeUninit::<ffi::bcm_l3_host_t>::zeroed();
+            ffi::bcm_l3_host_t_init(host.as_mut_ptr());
+            let mut host = host.assume_init();
+            host.l3a_flags |= ffi::BCM_L3_REPLACE;
+            host.l3a_vrf = spec.vrf.as_raw();
+            host.l3a_intf = spec.target.raw_id();
+            if spec.target.copy_to_cpu() {
+                host.l3a_flags |= ffi::BCM_L3_COPY_TO_CPU;
+            }
+            match spec.addr {
+                IpAddr::V4(addr) => {
+                    host.l3a_ip_addr = u32::from(addr);
+                }
+                IpAddr::V6(addr) => {
+                    host.l3a_flags |= ffi::BCM_L3_IP6;
+                    host.l3a_ip6_addr = addr.octets();
+                }
+            }
+            let rv = ffi::bcm_l3_host_add(spec.unit, &mut host);
+            if rv < 0 && rv != BCM_E_EXISTS {
+                return Err(SdkError::new("bcm_l3_host_add", rv, format!("vrf={}", spec.vrf.as_raw())));
+            }
+            Ok(())
+        }
+    }
+
+    fn l3_host_delete(&mut self, unit: i32, vrf: SeededVrf, addr: IpAddr) -> Result<(), SdkError> {
+        unsafe {
+            let mut host = MaybeUninit::<ffi::bcm_l3_host_t>::zeroed();
+            ffi::bcm_l3_host_t_init(host.as_mut_ptr());
+            let mut host = host.assume_init();
+            host.l3a_vrf = vrf.as_raw();
+            match addr {
+                IpAddr::V4(v4) => {
+                    host.l3a_ip_addr = u32::from(v4);
+                }
+                IpAddr::V6(v6) => {
+                    host.l3a_flags |= ffi::BCM_L3_IP6;
+                    host.l3a_ip6_addr = v6.octets();
+                }
+            }
+            let rv = ffi::bcm_l3_host_delete(unit, &mut host);
+            if rv < 0 && rv != BCM_E_NOT_FOUND {
+                return Err(SdkError::new(
+                    "bcm_l3_host_delete",
+                    rv,
+                    format!("vrf={} addr={}", vrf.as_raw(), addr),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn knet_netif_create(&mut self, spec: &KnetNetifSpec) -> Result<i32, SdkError> {
+        unsafe {
+            let mut netif = MaybeUninit::<ffi::bcm_knet_netif_t>::zeroed();
+            ffi::bcm_knet_netif_t_init(netif.as_mut_ptr());
+            let mut netif = netif.assume_init();
+            netif.type_ = ffi::BCM_KNET_NETIF_T_TX_LOCAL_PORT as c_int;
+            netif.flags = ffi::BCM_KNET_NETIF_F_KEEP_RX_TAG;
+            netif.port = spec.port.as_raw();
+            netif.vlan = spec.vlan;
+            netif.mac_addr = spec.mac.as_bytes();
+            let bytes = spec.name.as_bytes();
+            let n = bytes.len().min(netif.name.len() - 1);
+            for i in 0..n {
+                netif.name[i] = bytes[i] as c_char;
+            }
+            let rv = ffi::bcm_knet_netif_create(spec.unit, &mut netif);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_knet_netif_create", rv, &spec.name));
+            }
+            Ok(netif.id)
+        }
+    }
+
+    fn knet_filter_create(&mut self, spec: &KnetFilterSpec) -> Result<i32, SdkError> {
+        unsafe {
+            let mut filter = MaybeUninit::<ffi::bcm_knet_filter_t>::zeroed();
+            ffi::bcm_knet_filter_t_init(filter.as_mut_ptr());
+            let mut filter = filter.assume_init();
+            filter.type_ = ffi::BCM_KNET_FILTER_T_RX_PKT as c_int;
+            filter.priority = spec.priority;
+            filter.dest_type = ffi::BCM_KNET_DEST_T_NETIF as c_int;
+            filter.dest_id = spec.dest_netif_id;
+            filter.match_flags = ffi::BCM_KNET_FILTER_M_INGPORT;
+            filter.m_ingport = spec.ing_port.as_raw();
+            let bytes = spec.desc.as_bytes();
+            let n = bytes.len().min(filter.desc.len() - 1);
+            for i in 0..n {
+                filter.desc[i] = bytes[i] as c_char;
+            }
+            let rv = ffi::bcm_knet_filter_create(spec.unit, &mut filter);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_knet_filter_create", rv, &spec.desc));
+            }
+            Ok(filter.id)
+        }
+    }
+
+    fn knet_sflow_filter_create(&mut self, unit: i32, priority: i32) -> Result<i32, SdkError> {
+        unsafe {
+            let mut filter = MaybeUninit::<ffi::bcm_knet_filter_t>::zeroed();
+            ffi::bcm_knet_filter_t_init(filter.as_mut_ptr());
+            let mut filter = filter.assume_init();
+            filter.type_ = ffi::BCM_KNET_FILTER_T_RX_PKT as c_int;
+            filter.priority = priority;
+            filter.dest_type = ffi::BCM_KNET_DEST_T_BCM_RX_API as c_int;
+            filter.match_flags = ffi::BCM_KNET_FILTER_M_REASON;
+            let word = RX_REASON_SAMPLE_SOURCE / 32;
+            let bit = RX_REASON_SAMPLE_SOURCE % 32;
+            if word < filter.m_reason.pbits.len() {
+                filter.m_reason.pbits[word] |= 1u32 << bit;
+            }
+            let desc = b"rx-sflow-sample";
+            let n = desc.len().min(filter.desc.len() - 1);
+            for i in 0..n {
+                filter.desc[i] = desc[i] as c_char;
+            }
+            let rv = ffi::bcm_knet_filter_create(unit, &mut filter);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_knet_filter_create", rv, "rx-sflow-sample"));
+            }
+            Ok(filter.id)
+        }
+    }
+
+    fn register_sflow_rx(
+        &mut self,
+        unit: i32,
+        sender: mpsc::SyncSender<RawSampledPacket>,
+    ) -> Result<(), SdkError> {
+        {
+            let mut guard = SFLOW_RX_SENDER
+                .lock()
+                .map_err(|_| SdkError::new("register_sflow_rx", -1, "mutex poisoned"))?;
+            *guard = Some(sender);
+        }
+        let cname = CString::new("lypy-sflow").unwrap();
+        let rv = unsafe {
+            bcm_rx_register(
+                unit,
+                cname.as_ptr(),
+                Some(sflow_rx_trampoline),
+                100,
+                std::ptr::null_mut(),
+                BCM_RCO_F_ALL_COS,
+            )
+        };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_rx_register", rv, "lypy-sflow"));
+        }
+        Ok(())
+    }
+
+    fn field_group_create(&mut self, spec: &FieldGroupSpec) -> Result<FieldGroupId, SdkError> {
+        unsafe {
+            let mut cfg = MaybeUninit::<ffi::bcm_field_group_config_t>::zeroed();
+            ffi::bcm_field_group_config_t_init(cfg.as_mut_ptr());
+            let mut cfg = cfg.assume_init();
+            cfg.flags = ffi::BCM_FIELD_GROUP_CREATE_WITH_ID
+                | ffi::BCM_FIELD_GROUP_CREATE_WITH_MODE
+                | ffi::BCM_FIELD_GROUP_CREATE_WITH_ASET;
+            cfg.group = spec.group_id.as_raw();
+            cfg.priority = spec.priority;
+            cfg.mode = ffi::bcm_field_group_mode_e_bcmFieldGroupModeAuto;
+
+            qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyStageIngress);
+            qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyInPort);
+            match spec.group_id {
+                FieldGroupId::Ipv4Sec => {
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifySrcIp);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyIpProtocol);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyL4SrcPort);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyL4DstPort);
+                }
+                FieldGroupId::Ipv6Sec => {
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifySrcIp6);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyIpProtocol);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyL4SrcPort);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyL4DstPort);
+                }
+                FieldGroupId::ControlPlane => {
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyIpProtocol);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyL4SrcPort);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyL4DstPort);
+                }
+                FieldGroupId::L2Ebtables => {
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyEtherType);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyDstMac);
+                }
+            }
+            aset_add(&mut cfg.aset, ffi::bcm_field_action_e_bcmFieldActionDrop);
+            aset_add(&mut cfg.aset, ffi::bcm_field_action_e_bcmFieldActionCopyToCpu);
+            aset_add(&mut cfg.aset, ffi::bcm_field_action_e_bcmFieldActionCopyToCpuCancel);
+            aset_add(&mut cfg.aset, ffi::bcm_field_action_e_bcmFieldActionCosQCpuNew);
+
+            let bytes = spec.name.as_bytes();
+            let n = bytes.len().min(cfg.name.len() - 1);
+            cfg.name[..n].copy_from_slice(&bytes[..n]);
+            let rv = ffi::bcm_field_group_config_create(spec.unit, &mut cfg);
+            if rv < 0 {
+                return Err(SdkError::new(
+                    "bcm_field_group_config_create",
+                    rv,
+                    format!("gid={}", spec.group_id.as_raw()),
+                ));
+            }
+            Ok(spec.group_id)
+        }
+    }
+
+    fn field_entry_create_and_install(&mut self, spec: &FieldEntrySpec) -> Result<i32, SdkError> {
+        unsafe {
+            let gid = spec.rule.group_id();
+            let mut eid: ffi::bcm_field_entry_t = spec.entry_id;
+            let rv = ffi::bcm_field_entry_create(spec.unit, gid.as_raw(), &mut eid);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_field_entry_create", rv, format!("gid={}", gid.as_raw())));
+            }
+            let rv = ffi::bcm_field_entry_prio_set(spec.unit, eid, spec.priority);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_field_entry_prio_set", rv, format!("eid={}", eid)));
+            }
+            match &spec.rule {
+                FieldRule::Ipv4Sec {
+                    in_port,
+                    src_ip,
+                    ip_proto,
+                    l4_src_port,
+                    l4_dst_port,
+                    ..
+                } => {
+                    if let Some(p) = in_port {
+                        let rv = ffi::bcm_field_qualify_InPort(spec.unit, eid, p.as_raw(), -1);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_InPort", rv, format!("port={}", p)));
+                        }
+                    }
+                    if let Some((ip, mask)) = src_ip {
+                        let rv = ffi::bcm_field_qualify_SrcIp(spec.unit, eid, u32::from(*ip), u32::from(*mask));
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_SrcIp", rv, ""));
+                        }
+                    }
+                    if let Some(proto) = ip_proto {
+                        let rv = ffi::bcm_field_qualify_IpProtocol(spec.unit, eid, *proto, 0xff);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_IpProtocol", rv, ""));
+                        }
+                    }
+                    if let Some((port, mask)) = l4_src_port {
+                        let rv = ffi::bcm_field_qualify_L4SrcPort(spec.unit, eid, *port as c_int, *mask as c_int);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_L4SrcPort", rv, ""));
+                        }
+                    }
+                    if let Some((port, mask)) = l4_dst_port {
+                        let rv = ffi::bcm_field_qualify_L4DstPort(spec.unit, eid, *port as c_int, *mask as c_int);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_L4DstPort", rv, ""));
+                        }
+                    }
+                }
+                FieldRule::Ipv6Sec {
+                    in_port,
+                    src_ip6,
+                    ip_proto,
+                    l4_src_port,
+                    l4_dst_port,
+                    ..
+                } => {
+                    if let Some(p) = in_port {
+                        let rv = ffi::bcm_field_qualify_InPort(spec.unit, eid, p.as_raw(), -1);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_InPort", rv, format!("port={}", p)));
+                        }
+                    }
+                    if let Some((ip, mask)) = src_ip6 {
+                        let mut ip_b = ip.octets();
+                        let mut mask_b = mask.octets();
+                        let rv = ffi::bcm_field_qualify_SrcIp6(spec.unit, eid, ip_b.as_mut_ptr(), mask_b.as_mut_ptr());
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_SrcIp6", rv, ""));
+                        }
+                    }
+                    if let Some(proto) = ip_proto {
+                        let rv = ffi::bcm_field_qualify_IpProtocol(spec.unit, eid, *proto, 0xff);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_IpProtocol", rv, ""));
+                        }
+                    }
+                    if let Some((port, mask)) = l4_src_port {
+                        let rv = ffi::bcm_field_qualify_L4SrcPort(spec.unit, eid, *port as c_int, *mask as c_int);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_L4SrcPort", rv, ""));
+                        }
+                    }
+                    if let Some((port, mask)) = l4_dst_port {
+                        let rv = ffi::bcm_field_qualify_L4DstPort(spec.unit, eid, *port as c_int, *mask as c_int);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_L4DstPort", rv, ""));
+                        }
+                    }
+                }
+                FieldRule::ControlPlane {
+                    in_port,
+                    ip_proto,
+                    l4_src_port,
+                    l4_dst_port,
+                    ..
+                } => {
+                    if let Some(p) = in_port {
+                        let rv = ffi::bcm_field_qualify_InPort(spec.unit, eid, p.as_raw(), -1);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_InPort", rv, format!("port={}", p)));
+                        }
+                    }
+                    if let Some(proto) = ip_proto {
+                        let rv = ffi::bcm_field_qualify_IpProtocol(spec.unit, eid, *proto, 0xff);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_IpProtocol", rv, ""));
+                        }
+                    }
+                    if let Some((port, mask)) = l4_src_port {
+                        let rv = ffi::bcm_field_qualify_L4SrcPort(spec.unit, eid, *port as c_int, *mask as c_int);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_L4SrcPort", rv, ""));
+                        }
+                    }
+                    if let Some((port, mask)) = l4_dst_port {
+                        let rv = ffi::bcm_field_qualify_L4DstPort(spec.unit, eid, *port as c_int, *mask as c_int);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_L4DstPort", rv, ""));
+                        }
+                    }
+                }
+                FieldRule::L2Ebtables {
+                    in_port,
+                    ether_type,
+                    dst_mac,
+                    ..
+                } => {
+                    if let Some(p) = in_port {
+                        let rv = ffi::bcm_field_qualify_InPort(spec.unit, eid, p.as_raw(), -1);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_InPort", rv, format!("port={}", p)));
+                        }
+                    }
+                    if let Some(etype) = ether_type {
+                        let rv = ffi::bcm_field_qualify_EtherType(spec.unit, eid, *etype, 0xffff);
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_EtherType", rv, ""));
+                        }
+                    }
+                    if let Some((mac, mask)) = dst_mac {
+                        let mut m = *mac;
+                        let mut mk = *mask;
+                        let rv = ffi::bcm_field_qualify_DstMac(spec.unit, eid, m.as_mut_ptr(), mk.as_mut_ptr());
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_qualify_DstMac", rv, ""));
+                        }
+                    }
+                }
+            }
+            match spec.rule.action() {
+                FieldActionKind::Drop => {
+                    let rv = ffi::bcm_field_action_add(spec.unit, eid, ffi::bcm_field_action_e_bcmFieldActionDrop, 0, 0);
+                    if rv < 0 {
+                        return Err(SdkError::new("bcm_field_action_add", rv, "Drop"));
+                    }
+                    let rv = ffi::bcm_field_action_add(
+                        spec.unit,
+                        eid,
+                        ffi::bcm_field_action_e_bcmFieldActionCopyToCpuCancel,
+                        0,
+                        0,
+                    );
+                    if rv < 0 {
+                        return Err(SdkError::new("bcm_field_action_add", rv, "CopyToCpuCancel"));
+                    }
+                }
+                FieldActionKind::CopyToCpu => {
+                    let rv = ffi::bcm_field_action_add(spec.unit, eid, ffi::bcm_field_action_e_bcmFieldActionCopyToCpu, 0, 0);
+                    if rv < 0 {
+                        return Err(SdkError::new("bcm_field_action_add", rv, "CopyToCpu"));
+                    }
+                }
+                FieldActionKind::SetClass(cls) => {
+                    let rv = ffi::bcm_field_action_add(spec.unit, eid, ffi::bcm_field_action_e_bcmFieldActionCosQCpuNew, *cls, 0);
+                    if rv < 0 {
+                        return Err(SdkError::new("bcm_field_action_add", rv, "CosQCpuNew"));
+                    }
+                }
+                FieldActionKind::Police { class_id, .. } => {
+                    let cls = class_id.unwrap_or(0);
+                    let rv = ffi::bcm_field_action_add(spec.unit, eid, ffi::bcm_field_action_e_bcmFieldActionCosQCpuNew, cls, 0);
+                    if rv < 0 {
+                        return Err(SdkError::new("bcm_field_action_add", rv, "PoliceCosQ"));
+                    }
+                }
+                FieldActionKind::Accept => {}
+            }
+            let rv = ffi::bcm_field_entry_install(spec.unit, eid);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_field_entry_install", rv, format!("eid={}", eid)));
+            }
+            Ok(eid)
+        }
+    }
+
+    fn port_enable_set(&mut self, unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError> {
+        let rv = unsafe { ffi::bcm_port_enable_set(unit, port.as_raw(), if enable { 1 } else { 0 }) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_enable_set", rv, format!("port={}", port)));
+        }
+        Ok(())
+    }
+
+    fn stat_get(&mut self, unit: i32, port: LogicalPort, stat_id: u32) -> Result<u64, SdkError> {
+        let mut val: u64 = 0;
+        let rv = unsafe { ffi::bcm_stat_get(unit, port.as_raw(), stat_id, &mut val) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_stat_get", rv, format!("port={}", port)));
+        }
+        Ok(val)
+    }
+
+    fn port_speed_mbps(&mut self, unit: i32, port: LogicalPort) -> Result<u32, SdkError> {
+        let mut speed: c_int = 0;
+        let rv = unsafe { bcm_port_speed_get(unit, port.as_raw(), &mut speed) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_speed_get", rv, format!("port={}", port)));
+        }
+        Ok(speed.max(0) as u32)
+    }
+
+    fn port_link_up(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError> {
+        let mut status: c_int = 0;
+        let rv = unsafe { ffi::bcm_port_link_status_get(unit, port.as_raw(), &mut status) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_link_status_get", rv, format!("port={}", port)));
+        }
+        Ok(status != 0)
+    }
+
+    fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
+        {
+            let mut guard = LINKSCAN_PORTS
+                .lock()
+                .map_err(|_| SdkError::new("enable_linkscan", -1, "mutex poisoned"))?;
+            let map = guard.get_or_insert_with(HashMap::new);
+            map.clear();
+            for (port, ifname) in port_map {
+                map.insert(port.as_raw(), ifname.clone());
+            }
+        }
+        let rv = unsafe { bcm_linkscan_register(0, Some(linkscan_trampoline)) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_linkscan_register", rv, ""));
+        }
+        let rv = unsafe { bcm_linkscan_enable_set(0, interval_us) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_linkscan_enable_set", rv, format!("us={}", interval_us)));
+        }
+        Ok(())
+    }
+
+    fn sync_linkscan_ports(&mut self, unit: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
+        for (port, ifname) in port_map {
+            let mut status: c_int = 0;
+            let rv = unsafe { ffi::bcm_port_link_status_get(unit, port.as_raw(), &mut status) };
+            if rv >= 0 {
+                let _ = crate::platform::write_knet_link_state(ifname, status != 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn stat_sync(&mut self) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_stat_sync(0) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_stat_sync", rv, ""));
+        }
+        Ok(())
+    }
+
+    fn set_port_sflow(&mut self, port: LogicalPort, ingress_rate: i32) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_port_sample_rate_set(0, port.as_raw(), ingress_rate, 0) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_port_sample_rate_set",
+                rv,
+                format!("port={} rate={}", port, ingress_rate),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DryRunBackend {
+    pub initialized_config: Option<String>,
+    pub diag_cmds: Vec<String>,
+    pub rx_started: bool,
+    pub switch_controls: BTreeMap<u32, i32>,
+    pub vlans: BTreeSet<u16>,
+    pub vlan_ports: BTreeMap<u16, (BTreeSet<i32>, BTreeSet<i32>)>,
+    pub vlan_controls: BTreeMap<RifVlan, (SeededVrf, RifId)>,
+    pub port_stp: BTreeMap<LogicalPort, i32>,
+    pub port_untagged_vlan: BTreeMap<LogicalPort, PortPvid>,
+    pub port_learn: BTreeMap<LogicalPort, u32>,
+    pub flood_blocks: BTreeSet<(LogicalPort, LogicalPort, u32)>,
+    pub vt_ports: BTreeMap<LogicalPort, VtPortGroupId>,
+    pub knet_vlan_xlates: BTreeMap<(String, u16), u16>,
+    pub l2_stations: Vec<L2StationSpec>,
+    pub l2_fdb: BTreeMap<(BridgeVid, UnicastMac), LogicalPort>,
+    pub vlan_translates: Vec<VlanTranslateSpec>,
+    pub l3_intfs: BTreeMap<RifId, L3IntfSpec>,
+    pub l3_ingresses: BTreeMap<RifId, L3IngressSpec>,
+    pub preallocated_traps: BTreeSet<StaticTrapId>,
+    pub l3_egresses: BTreeMap<i32, CreatableEgress>,
+    pub l3_ecmps: BTreeMap<EcmpGroupId, L3EcmpSpec>,
+    pub l3_routes: Vec<L3RouteSpec>,
+    pub l3_route_deletes: Vec<DeletableRoute>,
+    pub l3_hosts: Vec<L3HostSpec>,
+    pub l3_host_deletes: Vec<(SeededVrf, IpAddr)>,
+    pub knet_netifs: BTreeMap<i32, KnetNetifSpec>,
+    pub knet_names: BTreeSet<String>,
+    pub knet_filters: BTreeMap<i32, KnetFilterSpec>,
+    pub field_groups: BTreeMap<FieldGroupId, FieldGroupSpec>,
+    pub field_entries: Vec<FieldEntrySpec>,
+    pub port_enables: BTreeMap<LogicalPort, bool>,
+    pub linkscan_interval_us: Option<i32>,
+    pub linkscan_ports: BTreeMap<LogicalPort, String>,
+    pub linkscan_sync_count: usize,
+    pub stat_sync_count: usize,
+    pub sflow_rates: BTreeMap<LogicalPort, i32>,
+    pub sflow_filter_priority: Option<i32>,
+    pub sflow_rx_registered: bool,
+    pub mock_port_speeds_mbps: BTreeMap<LogicalPort, u32>,
+    pub mock_port_link_up: BTreeMap<LogicalPort, bool>,
+    pub ops_log: Vec<String>,
+}
+
+impl DryRunBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_egress_id(&self, id: i32) -> bool {
+        self.l3_egresses.contains_key(&id)
+            || (id == StaticTrapId::Discard.as_raw() && self.preallocated_traps.contains(&StaticTrapId::Discard))
+            || (id == StaticTrapId::Broadcast.as_raw() && self.preallocated_traps.contains(&StaticTrapId::Broadcast))
+    }
+}
+
+impl DataplaneBackend for DryRunBackend {
+    fn init_asic(&mut self, unit: i32, config_file: &str) -> Result<(), SdkError> {
+        self.initialized_config = Some(config_file.to_string());
+        self.preallocated_traps.insert(StaticTrapId::Discard);
+        self.preallocated_traps.insert(StaticTrapId::Broadcast);
+        self.ops_log.push(format!("init_asic(unit={}, cfg={})", unit, config_file));
+        Ok(())
+    }
+
+    fn run_diag_cmd(&mut self, unit: i32, cmd: &str) -> Result<(), SdkError> {
+        self.diag_cmds.push(cmd.to_string());
+        self.ops_log.push(format!("sh_process_command(unit={}, {})", unit, cmd));
+        Ok(())
+    }
+
+    fn rx_start(&mut self, unit: i32) -> Result<(), SdkError> {
+        self.rx_started = true;
+        self.ops_log.push(format!("rx_start(unit={})", unit));
+        Ok(())
+    }
+
+    fn switch_control_set(&mut self, _unit: i32, ctrl: u32, arg: i32) -> Result<bool, SdkError> {
+        self.switch_controls.insert(ctrl, arg);
+        Ok(true)
+    }
+
+    fn vlan_create(&mut self, _unit: i32, vid: HwVlan) -> Result<(), SdkError> {
+        self.vlans.insert(vid.as_u16());
+        Ok(())
+    }
+
+    fn vlan_port_add(
+        &mut self,
+        _unit: i32,
+        vid: HwVlan,
+        ports: &[PortOrCpu],
+        untagged_ports: &[PortOrCpu],
+    ) -> Result<(), SdkError> {
+        let raw = vid.as_u16();
+        self.vlans.insert(raw);
+        let entry = self.vlan_ports.entry(raw).or_default();
+        for &p in ports {
+            entry.0.insert(p.as_raw());
+        }
+        for &u in untagged_ports {
+            entry.1.insert(u.as_raw());
+        }
+        Ok(())
+    }
+
+    fn vlan_port_remove(&mut self, _unit: i32, vid: HwVlan, ports: &[PortOrCpu]) -> Result<(), SdkError> {
+        if let Some(entry) = self.vlan_ports.get_mut(&vid.as_u16()) {
+            for &p in ports {
+                let raw = p.as_raw();
+                entry.0.remove(&raw);
+                entry.1.remove(&raw);
+            }
+        }
+        Ok(())
+    }
+
+    fn vlan_control_vlan_set(
+        &mut self,
+        _unit: i32,
+        vid: RifVlan,
+        vrf: SeededVrf,
+        ingress_if: RifId,
+    ) -> Result<(), SdkError> {
+        // Reject two distinct RIFs colliding on the same VLAN, while allowing an
+        // existing RIF (same ingress_if) to transition VRF on netlink enslavement.
+        if let Some(&prev) = self.vlan_controls.get(&vid)
+            && prev.1 != ingress_if
+        {
+            return Err(SdkError::new(
+                "vlan_control_vlan_set",
+                -4,
+                format!(
+                    "VLAN {} VRF/RIF overwrite: ({}, {}) -> ({}, {})",
+                    vid.as_u16(),
+                    prev.0.as_raw(),
+                    prev.1.as_raw(),
+                    vrf.as_raw(),
+                    ingress_if.as_raw()
+                ),
+            ));
+        }
+        self.vlan_controls.insert(vid, (vrf, ingress_if));
+        Ok(())
+    }
+
+    fn port_stp_set(&mut self, _unit: i32, port: LogicalPort, state: i32) -> Result<(), SdkError> {
+        self.port_stp.insert(port, state);
+        Ok(())
+    }
+
+    fn port_untagged_vlan_set(&mut self, _unit: i32, port: LogicalPort, pvid: PortPvid) -> Result<(), SdkError> {
+        self.port_untagged_vlan.insert(port, pvid);
+        Ok(())
+    }
+
+    fn port_learn_set(&mut self, _unit: i32, port: LogicalPort, flags: u32) -> Result<(), SdkError> {
+        self.port_learn.insert(port, flags);
+        Ok(())
+    }
+
+    fn port_flood_block_set(
+        &mut self,
+        _unit: i32,
+        ing_port: LogicalPort,
+        egr_port: LogicalPort,
+        flags: u32,
+    ) -> Result<(), SdkError> {
+        if flags == 0 {
+            self.flood_blocks.retain(|&(i, e, _)| !(i == ing_port && e == egr_port));
+        } else {
+            self.flood_blocks.insert((ing_port, egr_port, flags));
+        }
+        Ok(())
+    }
+
+    fn port_vlan_translate_enable(
+        &mut self,
+        _unit: i32,
+        port: LogicalPort,
+        port_group_id: VtPortGroupId,
+    ) -> Result<(), SdkError> {
+        self.vt_ports.insert(port, port_group_id);
+        Ok(())
+    }
+
+    fn knet_vlan_xlate_set(&mut self, ifname: &str, mapping: KnetVlanMapping) -> Result<(), SdkError> {
+        self.knet_vlan_xlates
+            .insert((ifname.to_string(), mapping.internal_vid()), mapping.external_vid());
+        Ok(())
+    }
+
+    fn l2_station_add(&mut self, spec: &L2StationSpec) -> Result<i32, SdkError> {
+        self.l2_stations.push(spec.clone());
+        Ok(self.l2_stations.len() as i32)
+    }
+
+    fn l2_addr_port_get(
+        &mut self,
+        _unit: i32,
+        mac: UnicastMac,
+        vid: BridgeVid,
+    ) -> Result<Option<LogicalPort>, SdkError> {
+        Ok(self.l2_fdb.get(&(vid, mac)).copied())
+    }
+
+    fn vlan_translate_add(&mut self, spec: &VlanTranslateSpec) -> Result<(), SdkError> {
+        self.vlan_translates.push(spec.clone());
+        Ok(())
+    }
+
+    fn l3_intf_create(&mut self, spec: &L3IntfSpec) -> Result<RifId, SdkError> {
+        self.l3_intfs.insert(spec.intf_id, spec.clone());
+        Ok(spec.intf_id)
+    }
+
+    fn l3_ingress_create(&mut self, spec: &L3IngressSpec) -> Result<RifId, SdkError> {
+        let map_mode = self
+            .switch_controls
+            .get(&ffi::bcm_switch_control_e_bcmSwitchL3IngressInterfaceMapSet)
+            .copied()
+            .unwrap_or(0);
+        if spec.with_id && self.initialized_config.is_some() && map_mode == 0 && spec.ingress_intf_id.as_raw() < 4096 {
+            return Err(SdkError::new(
+                "l3_ingress_create",
+                -4,
+                format!(
+                    "ingress_intf_id {} < 4096 with bcmSwitchL3IngressInterfaceMapSet=0",
+                    spec.ingress_intf_id.as_raw()
+                ),
+            ));
+        }
+        self.l3_ingresses.insert(spec.ingress_intf_id, spec.clone());
+        Ok(spec.ingress_intf_id)
+    }
+
+    fn l3_egress_create(&mut self, _unit: i32, spec: &CreatableEgress) -> Result<i32, SdkError> {
+        let raw_id = spec.raw_id();
+        self.l3_egresses.insert(raw_id, spec.clone());
+        Ok(raw_id)
+    }
+
+    fn l3_egress_ecmp_create(&mut self, spec: &L3EcmpSpec) -> Result<EcmpGroupId, SdkError> {
+        for &path in spec.paths.as_slice() {
+            if !self.l3_egresses.contains_key(&path.as_raw()) {
+                return Err(SdkError::new(
+                    "l3_egress_ecmp_create",
+                    -7,
+                    format!("missing egress member {}", path.as_raw()),
+                ));
+            }
+        }
+        self.l3_ecmps.insert(spec.ecmp_id, spec.clone());
+        Ok(spec.ecmp_id)
+    }
+
+    fn l3_route_add(&mut self, spec: &L3RouteSpec) -> Result<(), SdkError> {
+        match spec.target {
+            RouteTarget::Ecmp(ecmp_id) => {
+                if !self.l3_ecmps.contains_key(&ecmp_id) {
+                    return Err(SdkError::new("l3_route_add", -7, format!("missing ECMP id {}", ecmp_id.as_raw())));
+                }
+            }
+            RouteTarget::Trap(t) => {
+                if !self.has_egress_id(t.as_raw()) {
+                    return Err(SdkError::new("l3_route_add", -7, format!("missing trap id {}", t.as_raw())));
+                }
+            }
+            RouteTarget::Nexthop(eid) => {
+                if !self.l3_egresses.contains_key(&eid.as_raw()) {
+                    return Err(SdkError::new("l3_route_add", -7, format!("missing egress id {}", eid.as_raw())));
+                }
+            }
+        }
+        // Mirror OpenBCM Tomahawk 1 ALPM Combined Mode (alpm_util_def_check):
+        // every VRF (including VRF 0 / BCM_L3_VRF_DEFAULT) must have a /0 root pivot
+        // for that IP family before any specific prefix can be inserted.
+        if !spec.prefix.is_default() {
+            let default_prefix = if spec.prefix.is_v6() {
+                RoutePrefix::DefaultV6
+            } else {
+                RoutePrefix::DefaultV4
+            };
+            let has_default = self.l3_routes.iter().any(|r| {
+                r.unit == spec.unit && r.vrf == spec.vrf && r.prefix == default_prefix
+            });
+            if !has_default {
+                return Err(SdkError::new(
+                    "l3_route_add",
+                    -4,
+                    format!(
+                        "ALPM Combined Mode: first route in VRF {} ({}) must be /0 before {:?}",
+                        spec.vrf.as_raw(),
+                        if spec.prefix.is_v6() { "v6" } else { "v4" },
+                        spec.prefix
+                    ),
+                ));
+            }
+        }
+        self.l3_routes.push(spec.clone());
+        Ok(())
+    }
+
+    fn l3_route_delete(&mut self, unit: i32, route: DeletableRoute) -> Result<(), SdkError> {
+        let vrf_raw = route.vrf_raw();
+        let prefix = route.prefix();
+        self.l3_routes
+            .retain(|r| !(r.unit == unit && r.vrf.as_raw() == vrf_raw && r.prefix == prefix));
+        self.l3_route_deletes.push(route);
+        Ok(())
+    }
+
+    fn l3_host_add(&mut self, spec: &L3HostSpec) -> Result<(), SdkError> {
+        if !self.has_egress_id(spec.target.raw_id()) {
+            return Err(SdkError::new("l3_host_add", -7, format!("missing egress id {}", spec.target.raw_id())));
+        }
+        self.l3_hosts
+            .retain(|h| !(h.unit == spec.unit && h.vrf == spec.vrf && h.addr == spec.addr));
+        self.l3_hosts.push(spec.clone());
+        Ok(())
+    }
+
+    fn l3_host_delete(&mut self, unit: i32, vrf: SeededVrf, addr: IpAddr) -> Result<(), SdkError> {
+        self.l3_hosts
+            .retain(|h| !(h.unit == unit && h.vrf == vrf && h.addr == addr));
+        self.l3_host_deletes.push((vrf, addr));
+        Ok(())
+    }
+
+    fn knet_netif_create(&mut self, spec: &KnetNetifSpec) -> Result<i32, SdkError> {
+        if !self.knet_names.insert(spec.name.clone()) {
+            return Err(SdkError::new("knet_netif_create", -8, format!("duplicate knet name {}", spec.name)));
+        }
+        self.knet_netifs.insert(spec.id, spec.clone());
+        Ok(spec.id)
+    }
+
+    fn knet_filter_create(&mut self, spec: &KnetFilterSpec) -> Result<i32, SdkError> {
+        if !self.knet_netifs.contains_key(&spec.dest_netif_id) {
+            return Err(SdkError::new(
+                "knet_filter_create",
+                -7,
+                format!("missing knet netif {}", spec.dest_netif_id),
+            ));
+        }
+        self.knet_filters.insert(spec.id, spec.clone());
+        Ok(spec.id)
+    }
+
+    fn knet_sflow_filter_create(&mut self, _unit: i32, priority: i32) -> Result<i32, SdkError> {
+        self.sflow_filter_priority = Some(priority);
+        Ok(999)
+    }
+
+    fn register_sflow_rx(
+        &mut self,
+        _unit: i32,
+        _sender: mpsc::SyncSender<RawSampledPacket>,
+    ) -> Result<(), SdkError> {
+        self.sflow_rx_registered = true;
+        Ok(())
+    }
+
+    fn field_group_create(&mut self, spec: &FieldGroupSpec) -> Result<FieldGroupId, SdkError> {
+        self.field_groups.insert(spec.group_id, spec.clone());
+        Ok(spec.group_id)
+    }
+
+    fn field_entry_create_and_install(&mut self, spec: &FieldEntrySpec) -> Result<i32, SdkError> {
+        let gid = spec.rule.group_id();
+        if !self.field_groups.contains_key(&gid) {
+            return Err(SdkError::new("field_entry_create", -7, format!("missing GID {}", gid.as_raw())));
+        }
+        self.field_entries.push(spec.clone());
+        Ok(spec.entry_id)
+    }
+
+    fn port_enable_set(&mut self, _unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError> {
+        self.port_enables.insert(port, enable);
+        Ok(())
+    }
+
+    fn stat_get(&mut self, _unit: i32, _port: LogicalPort, _stat_id: u32) -> Result<u64, SdkError> {
+        Ok(0)
+    }
+
+    fn port_speed_mbps(&mut self, _unit: i32, port: LogicalPort) -> Result<u32, SdkError> {
+        Ok(*self.mock_port_speeds_mbps.get(&port).unwrap_or(&10_000))
+    }
+
+    fn port_link_up(&mut self, _unit: i32, port: LogicalPort) -> Result<bool, SdkError> {
+        Ok(*self.mock_port_link_up.get(&port).unwrap_or(&true))
+    }
+
+    fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
+        self.linkscan_interval_us = Some(interval_us);
+        self.linkscan_ports.clear();
+        for (port, ifname) in port_map {
+            self.linkscan_ports.insert(*port, ifname.clone());
+        }
+        self.ops_log.push(format!("enable_linkscan(us={}, ports={})", interval_us, port_map.len()));
+        Ok(())
+    }
+
+    fn sync_linkscan_ports(&mut self, _unit: i32, _port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
+        self.linkscan_sync_count += 1;
+        Ok(())
+    }
+
+    fn stat_sync(&mut self) -> Result<(), SdkError> {
+        self.stat_sync_count += 1;
+        Ok(())
+    }
+
+    fn set_port_sflow(&mut self, port: LogicalPort, ingress_rate: i32) -> Result<(), SdkError> {
+        self.sflow_rates.insert(port, ingress_rate);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "openbcm")]
+    #[test]
+    fn verify_all_sdk_symbols_linked() {
+        let syms = BcmBackend::symbol_table();
+        assert_eq!(syms.len(), 65);
+        for (name, addr) in syms {
+            assert_ne!(addr, 0, "SDK symbol {} resolved to 0", name);
+        }
+    }
+
+    #[test]
+    fn soc_knet_vectors_layout() {
+        assert_eq!(std::mem::size_of::<kcom_chan_t>(), 32);
+        assert_eq!(std::mem::size_of::<soc_knet_vectors_t>(), 48);
+    }
+
+    #[test]
+    fn dry_run_backend_validates_dynamic_invariants() {
+        let mut dry = DryRunBackend::new();
+        let e1 = DynamicEgressId::try_new(100_004).unwrap();
+        let e2 = DynamicEgressId::try_new(100_005).unwrap();
+        let ecmp = L3EcmpSpec {
+            unit: 0,
+            ecmp_id: EcmpGroupId::try_new(200_000).unwrap(),
+            with_id: true,
+            paths: EcmpPaths::try_new(vec![e1, e2]).unwrap(),
+        };
+        assert!(dry.l3_egress_ecmp_create(&ecmp).is_err());
+
+        // Mirror TH1 ALPM Combined Mode (alpm_util_def_check): specific route before /0 in VRF 0 fails rv=-4
+        dry.l3_egress_create(0, &CreatableEgress::LocalCpuTrap).unwrap();
+        dry.l3_egress_create(0, &CreatableEgress::SubnetArpTrap).unwrap();
+        let vrf0 = SeededVrf::mint_after_alpm_seed(crate::types::VrfId::Default);
+        let fe80 = RoutePrefix::try_new("fe80::".parse().unwrap(), 64).unwrap();
+        let err = dry
+            .l3_route_add(&L3RouteSpec {
+                unit: 0,
+                vrf: vrf0,
+                prefix: fe80,
+                target: RouteTarget::Trap(StaticTrapId::SubnetArp),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, -4);
+
+        // Seeding ::/0 first unblocks fe80::/64
+        dry.l3_route_add(&L3RouteSpec {
+            unit: 0,
+            vrf: vrf0,
+            prefix: RoutePrefix::DefaultV6,
+            target: RouteTarget::Trap(StaticTrapId::LocalCpu),
+        })
+        .unwrap();
+        dry.l3_route_add(&L3RouteSpec {
+            unit: 0,
+            vrf: vrf0,
+            prefix: fe80,
+            target: RouteTarget::Trap(StaticTrapId::SubnetArp),
+        })
+        .unwrap();
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "lypy-switchd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Linux Netlink control plane and utilities for OpenBCM network switches"
+repository = "https://github.com/lypy/lypy-switchd"
+readme = "README.md"
+
+[features]
+default = ["openbcm"]
+openbcm = []
