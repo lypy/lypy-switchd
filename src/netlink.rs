@@ -13,7 +13,10 @@ pub const NETLINK_ROUTE: c_int = 0;
 
 pub const NLM_F_REQUEST: u16 = 0x01;
 pub const NLM_F_MULTI: u16 = 0x02;
+pub const NLM_F_ACK: u16 = 0x04;
+pub const NLM_F_REPLACE: u16 = 0x100;
 pub const NLM_F_DUMP: u16 = 0x300;
+pub const NLM_F_CREATE: u16 = 0x400;
 
 pub const NLMSG_NOOP: u16 = 1;
 pub const NLMSG_ERROR: u16 = 2;
@@ -31,12 +34,17 @@ pub const RTM_GETROUTE: u16 = 26;
 pub const RTM_NEWNEIGH: u16 = 28;
 pub const RTM_DELNEIGH: u16 = 29;
 pub const RTM_GETNEIGH: u16 = 30;
+pub const RTM_NEWQDISC: u16 = 36;
+pub const RTM_DELQDISC: u16 = 37;
+pub const RTM_NEWTFILTER: u16 = 44;
+pub const RTM_DELTFILTER: u16 = 45;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
 
 pub const RTMGRP_LINK: u32 = 0x1;
 pub const RTMGRP_NEIGH: u32 = 0x4;
+pub const RTMGRP_TC: u32 = 0x8;
 pub const RTMGRP_IPV4_IFADDR: u32 = 0x10;
 pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 pub const RTMGRP_IPV6_IFADDR: u32 = 0x100;
@@ -94,6 +102,32 @@ pub const RTN_BROADCAST: u8 = 3;
 pub const RTN_ANYCAST: u8 = 4;
 pub const RTN_BLACKHOLE: u8 = 6;
 pub const RTN_UNREACHABLE: u8 = 7;
+
+pub const TC_H_CLSACT: u32 = 0xffff_fff1;
+pub const TC_H_MIN_INGRESS: u32 = 0xffff_fff2;
+pub const TC_H_CLSACT_HANDLE: u32 = 0xffff_0000;
+
+pub const TCA_KIND: u16 = 1;
+pub const TCA_OPTIONS: u16 = 2;
+pub const TCA_FLOWER_ACT: u16 = 3;
+pub const TCA_FLOWER_KEY_ETH_TYPE: u16 = 8;
+pub const TCA_FLOWER_KEY_VLAN_ID: u16 = 23;
+pub const TCA_ACT_KIND: u16 = 1;
+pub const TCA_ACT_OPTIONS: u16 = 2;
+pub const TCA_VLAN_PARMS: u16 = 2;
+pub const TCA_VLAN_PUSH_VLAN_ID: u16 = 3;
+pub const TCA_VLAN_ACT_POP: i32 = 1;
+pub const TCA_VLAN_ACT_MODIFY: i32 = 3;
+pub const TC_ACT_PIPE: i32 = 3;
+pub const NLA_F_NESTED: u16 = 1 << 15;
+pub const ETH_P_8021Q: u16 = 0x8100;
+
+// Linux socket option constants (used on AF_NETLINK sockets).
+const SOL_SOCKET: c_int = 1;
+const SO_RCVBUF: c_int = 8;
+const SO_RCVBUFFORCE: c_int = 33;
+const SOL_NETLINK: c_int = 270;
+const NETLINK_NO_ENOBUFS: c_int = 5;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -198,6 +232,30 @@ pub struct NexthopGrpRaw {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[allow(non_snake_case)]
+pub struct TcMsg {
+    pub tcm_family: u8,
+    pub tcm__pad1: u8,
+    pub tcm__pad2: u16,
+    pub tcm_ifindex: i32,
+    pub tcm_handle: u32,
+    pub tcm_parent: u32,
+    pub tcm_info: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TcVlan {
+    pub index: u32,
+    pub capab: u32,
+    pub action: i32,
+    pub refcnt: i32,
+    pub bindcnt: i32,
+    pub v_action: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct PollFd {
     pub fd: c_int,
     pub events: i16,
@@ -207,10 +265,18 @@ pub struct PollFd {
 unsafe extern "C" {
     fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     fn bind(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int;
+    fn setsockopt(
+        fd: c_int,
+        level: c_int,
+        optname: c_int,
+        optval: *const c_void,
+        optlen: u32,
+    ) -> c_int;
     fn send(sockfd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
     fn recv(sockfd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
     fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn if_nametoindex(ifname: *const std::os::raw::c_char) -> c_uint;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +349,7 @@ pub enum NetlinkEvent {
     NewLink(LinkInfo),
     DelLink { ifindex: i32, ifname: String },
     BridgeVlan(BridgeVlanInfo),
+    BridgeVlanDel { ifname: String, vids: Vec<BridgeVid> },
     NewAddr(AddrInfo),
     DelAddr(AddrInfo),
     NewNeigh(NeighInfo),
@@ -291,6 +358,7 @@ pub enum NetlinkEvent {
     DelNexthop { id: NexthopId },
     NewRoute(RouteInfo),
     DelRoute { table: String, prefix: RoutePrefix },
+    TcChanged { ifindex: i32 },
 }
 
 pub struct NetlinkSocket {
@@ -300,12 +368,53 @@ pub struct NetlinkSocket {
     table_to_vrf: BTreeMap<u32, String>,
 }
 
+const COMMAND_SOCKET_RCVBUF_BYTES: c_int = 256 * 1024;
+const EVENT_SOCKET_RCVBUF_BYTES: c_int = 64 * 1024 * 1024;
+
 impl NetlinkSocket {
     pub fn open(subscribe_groups: u32) -> Result<Self, String> {
+        Self::open_with_rcvbuf(subscribe_groups, EVENT_SOCKET_RCVBUF_BYTES)
+    }
+
+    pub fn open_command() -> Result<Self, String> {
+        Self::open_with_rcvbuf(0, COMMAND_SOCKET_RCVBUF_BYTES)
+    }
+
+    fn open_with_rcvbuf(subscribe_groups: u32, rcvbuf: c_int) -> Result<Self, String> {
         let fd = unsafe { socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) };
         if fd < 0 {
             return Err(format!("socket(AF_NETLINK) failed: {}", std::io::Error::last_os_error()));
         }
+        let rc_force = unsafe {
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_RCVBUFFORCE,
+                &rcvbuf as *const c_int as *const c_void,
+                std::mem::size_of::<c_int>() as u32,
+            )
+        };
+        if rc_force < 0 {
+            let _ = unsafe {
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    &rcvbuf as *const c_int as *const c_void,
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
+        }
+        let no_enobufs: c_int = 1;
+        let _ = unsafe {
+            setsockopt(
+                fd,
+                SOL_NETLINK,
+                NETLINK_NO_ENOBUFS,
+                &no_enobufs as *const c_int as *const c_void,
+                std::mem::size_of::<c_int>() as u32,
+            )
+        };
         let sa = SockAddrNl {
             nl_family: AF_NETLINK as u16,
             nl_pad: 0,
@@ -451,6 +560,69 @@ impl NetlinkSocket {
         }
         Ok(all)
     }
+
+    fn next_seq(&mut self) -> u32 {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        seq
+    }
+
+    fn send_and_recv_ack(
+        &mut self,
+        msg: &[u8],
+        expected_seq: u32,
+        ignore_eexist: bool,
+        ignore_enoent: bool,
+    ) -> Result<(), String> {
+        let n = unsafe { send(self.fd, msg.as_ptr() as *const c_void, msg.len(), 0) };
+        if n < 0 {
+            return Err(format!(
+                "netlink send failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let r = unsafe { recv(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
+            if r < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("netlink recv ack failed: {}", err));
+            }
+            if r == 0 {
+                return Err("netlink socket closed while awaiting ACK".to_string());
+            }
+            let mut slice = &buf[..r as usize];
+            while let Some(hdr) = read_struct::<NlMsgHdr>(slice) {
+                let msg_len = hdr.nlmsg_len as usize;
+                if msg_len < std::mem::size_of::<NlMsgHdr>() || msg_len > slice.len() {
+                    break;
+                }
+                if hdr.nlmsg_type == NLMSG_ERROR && hdr.nlmsg_seq == expected_seq {
+                    let payload = &slice[std::mem::size_of::<NlMsgHdr>()..msg_len];
+                    if payload.len() >= 4 {
+                        let err =
+                            i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        if err == 0
+                            || (ignore_eexist && err == -17)
+                            || (ignore_enoent && err == -2)
+                        {
+                            return Ok(());
+                        }
+                        return Err(format!("netlink error {}", err));
+                    }
+                    return Err("truncated NLMSG_ERROR payload".to_string());
+                }
+                let step = align4(msg_len);
+                if step >= slice.len() {
+                    break;
+                }
+                slice = &slice[step..];
+            }
+        }
+    }
 }
 
 impl Drop for NetlinkSocket {
@@ -572,6 +744,15 @@ pub fn parse_netlink_buffer(
                     events.push(ev);
                 }
             }
+            RTM_DELQDISC | RTM_DELTFILTER => {
+                if let Some(tc) = read_struct::<TcMsg>(payload) {
+                    if tc.tcm_ifindex > 0 {
+                        events.push(NetlinkEvent::TcChanged {
+                            ifindex: tc.tcm_ifindex,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
         let step = align4(msg_len);
@@ -592,9 +773,6 @@ fn parse_link_msg(
     let ifi = read_struct::<IfInfoMsg>(payload)?;
     let attrs = iter_attrs(&payload[std::mem::size_of::<IfInfoMsg>()..]);
     if ifi.ifi_family == AF_BRIDGE {
-        if is_del {
-            return None;
-        }
         let mut ifname = ifmap.get(&ifi.ifi_index).cloned().unwrap_or_default();
         let mut vlans = Vec::new();
         let mut untagged_vlans = Vec::new();
@@ -639,6 +817,12 @@ fn parse_link_msg(
         }
         if ifname.is_empty() || vlans.is_empty() {
             return None;
+        }
+        if is_del {
+            return Some(NetlinkEvent::BridgeVlanDel {
+                ifname,
+                vids: vlans,
+            });
         }
         return Some(NetlinkEvent::BridgeVlan(BridgeVlanInfo {
             ifname,
@@ -1028,6 +1212,223 @@ fn parse_route_msg(
     }))
 }
 
+fn append_nla(buf: &mut Vec<u8>, nla_type: u16, data: &[u8]) {
+    let nla_len = (4 + data.len()) as u16;
+    buf.extend_from_slice(&nla_len.to_ne_bytes());
+    buf.extend_from_slice(&nla_type.to_ne_bytes());
+    buf.extend_from_slice(data);
+    while buf.len() % 4 != 0 {
+        buf.push(0);
+    }
+}
+
+fn append_nlmsghdr_and_tcmsg(buf: &mut Vec<u8>, hdr: NlMsgHdr, tc: TcMsg) {
+    buf.extend_from_slice(&hdr.nlmsg_len.to_ne_bytes());
+    buf.extend_from_slice(&hdr.nlmsg_type.to_ne_bytes());
+    buf.extend_from_slice(&hdr.nlmsg_flags.to_ne_bytes());
+    buf.extend_from_slice(&hdr.nlmsg_seq.to_ne_bytes());
+    buf.extend_from_slice(&hdr.nlmsg_pid.to_ne_bytes());
+
+    buf.push(tc.tcm_family);
+    buf.push(tc.tcm__pad1);
+    buf.extend_from_slice(&tc.tcm__pad2.to_ne_bytes());
+    buf.extend_from_slice(&tc.tcm_ifindex.to_ne_bytes());
+    buf.extend_from_slice(&tc.tcm_handle.to_ne_bytes());
+    buf.extend_from_slice(&tc.tcm_parent.to_ne_bytes());
+    buf.extend_from_slice(&tc.tcm_info.to_ne_bytes());
+}
+
+pub fn build_tc_clsact_qdisc_msg(ifindex: i32, seq: u32) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(64);
+    let hdr = NlMsgHdr {
+        nlmsg_len: 0,
+        nlmsg_type: RTM_NEWQDISC,
+        nlmsg_flags: NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        nlmsg_seq: seq,
+        nlmsg_pid: 0,
+    };
+    let tc = TcMsg {
+        tcm_family: 0,
+        tcm__pad1: 0,
+        tcm__pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: TC_H_CLSACT_HANDLE,
+        tcm_parent: TC_H_CLSACT,
+        tcm_info: 0,
+    };
+    append_nlmsghdr_and_tcmsg(&mut msg, hdr, tc);
+    append_nla(&mut msg, TCA_KIND, b"clsact\0");
+    let total_len = msg.len() as u32;
+    msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    msg
+}
+
+pub fn build_tc_vlan_xlate_filter_msg(
+    ifindex: i32,
+    internal_vid: u16,
+    external_vid: u16,
+    seq: u32,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(256);
+    let hdr = NlMsgHdr {
+        nlmsg_len: 0,
+        nlmsg_type: RTM_NEWTFILTER,
+        nlmsg_flags: NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        nlmsg_seq: seq,
+        nlmsg_pid: 0,
+    };
+    let tc = TcMsg {
+        tcm_family: 0,
+        tcm__pad1: 0,
+        tcm__pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: internal_vid as u32,
+        tcm_parent: TC_H_MIN_INGRESS,
+        tcm_info: (10u32 << 16) | (ETH_P_8021Q.to_be() as u32),
+    };
+    append_nlmsghdr_and_tcmsg(&mut msg, hdr, tc);
+    append_nla(&mut msg, TCA_KIND, b"flower\0");
+
+    // Innermost: TCA_ACT_OPTIONS containing TCA_VLAN_PARMS (+ TCA_VLAN_PUSH_VLAN_ID for modify)
+    let mut act_opts = Vec::with_capacity(48);
+    let vlan = TcVlan {
+        index: 0,
+        capab: 0,
+        action: TC_ACT_PIPE,
+        refcnt: 0,
+        bindcnt: 0,
+        v_action: if external_vid == 0 {
+            TCA_VLAN_ACT_POP
+        } else {
+            TCA_VLAN_ACT_MODIFY
+        },
+    };
+    let mut vlan_bytes = Vec::with_capacity(std::mem::size_of::<TcVlan>());
+    vlan_bytes.extend_from_slice(&vlan.index.to_ne_bytes());
+    vlan_bytes.extend_from_slice(&vlan.capab.to_ne_bytes());
+    vlan_bytes.extend_from_slice(&vlan.action.to_ne_bytes());
+    vlan_bytes.extend_from_slice(&vlan.refcnt.to_ne_bytes());
+    vlan_bytes.extend_from_slice(&vlan.bindcnt.to_ne_bytes());
+    vlan_bytes.extend_from_slice(&vlan.v_action.to_ne_bytes());
+    append_nla(&mut act_opts, TCA_VLAN_PARMS, &vlan_bytes);
+    if external_vid > 0 {
+        append_nla(&mut act_opts, TCA_VLAN_PUSH_VLAN_ID, &external_vid.to_ne_bytes());
+    }
+
+    // Action index 1: TCA_ACT_KIND + nested TCA_ACT_OPTIONS
+    let mut act_entry = Vec::with_capacity(64);
+    append_nla(&mut act_entry, TCA_ACT_KIND, b"vlan\0");
+    append_nla(&mut act_entry, TCA_ACT_OPTIONS | NLA_F_NESTED, &act_opts);
+
+    // TCA_FLOWER_ACT containing nested action index 1
+    let mut flower_act = Vec::with_capacity(80);
+    append_nla(&mut flower_act, 1 | NLA_F_NESTED, &act_entry);
+
+    // TCA_OPTIONS containing flower keys + nested TCA_FLOWER_ACT
+    let mut options = Vec::with_capacity(128);
+    append_nla(
+        &mut options,
+        TCA_FLOWER_KEY_ETH_TYPE,
+        &ETH_P_8021Q.to_be().to_ne_bytes(),
+    );
+    append_nla(&mut options, TCA_FLOWER_KEY_VLAN_ID, &internal_vid.to_ne_bytes());
+    append_nla(&mut options, TCA_FLOWER_ACT | NLA_F_NESTED, &flower_act);
+
+    append_nla(&mut msg, TCA_OPTIONS | NLA_F_NESTED, &options);
+
+    let total_len = msg.len() as u32;
+    msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    msg
+}
+
+pub fn build_tc_vlan_xlate_del_msg(
+    ifindex: i32,
+    internal_vid: u16,
+    seq: u32,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(64);
+    let hdr = NlMsgHdr {
+        nlmsg_len: 0,
+        nlmsg_type: RTM_DELTFILTER,
+        nlmsg_flags: NLM_F_REQUEST | NLM_F_ACK,
+        nlmsg_seq: seq,
+        nlmsg_pid: 0,
+    };
+    let tc = TcMsg {
+        tcm_family: 0,
+        tcm__pad1: 0,
+        tcm__pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: internal_vid as u32,
+        tcm_parent: TC_H_MIN_INGRESS,
+        tcm_info: (10u32 << 16) | (ETH_P_8021Q.to_be() as u32),
+    };
+    append_nlmsghdr_and_tcmsg(&mut msg, hdr, tc);
+    append_nla(&mut msg, TCA_KIND, b"flower\0");
+
+    let total_len = msg.len() as u32;
+    msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    msg
+}
+
+fn resolve_tc_ifindex(ifname: &str) -> Result<i32, String> {
+    let c_ifname = std::ffi::CString::new(ifname)
+        .map_err(|e| format!("invalid interface name {}: {}", ifname, e))?;
+    let idx = unsafe { if_nametoindex(c_ifname.as_ptr()) };
+    if idx == 0 {
+        return Err(format!("if_nametoindex({}) returned 0", ifname));
+    }
+    Ok(idx as i32)
+}
+
+impl NetlinkSocket {
+    pub fn install_tc_vlan_xlate_on(
+        &mut self,
+        ifname: &str,
+        internal_vid: u16,
+        external_vid: u16,
+    ) -> Result<(), String> {
+        let ifindex = resolve_tc_ifindex(ifname)?;
+        let qdisc_seq = self.next_seq();
+        let qdisc_msg = build_tc_clsact_qdisc_msg(ifindex, qdisc_seq);
+        self.send_and_recv_ack(&qdisc_msg, qdisc_seq, true, false)?;
+
+        let filter_seq = self.next_seq();
+        let filter_msg = build_tc_vlan_xlate_filter_msg(ifindex, internal_vid, external_vid, filter_seq);
+        self.send_and_recv_ack(&filter_msg, filter_seq, false, false)?;
+        Ok(())
+    }
+
+    pub fn delete_tc_vlan_xlate_on(
+        &mut self,
+        ifname: &str,
+        internal_vid: u16,
+    ) -> Result<(), String> {
+        let ifindex = resolve_tc_ifindex(ifname)?;
+        let del_seq = self.next_seq();
+        let del_msg = build_tc_vlan_xlate_del_msg(ifindex, internal_vid, del_seq);
+        self.send_and_recv_ack(&del_msg, del_seq, false, true)?;
+        Ok(())
+    }
+}
+
+pub fn install_tc_vlan_xlate(
+    ifname: &str,
+    internal_vid: u16,
+    external_vid: u16,
+) -> Result<(), String> {
+    let mut sock = NetlinkSocket::open_command()?;
+    sock.install_tc_vlan_xlate_on(ifname, internal_vid, external_vid)
+}
+
+pub fn delete_tc_vlan_xlate(
+    ifname: &str,
+    internal_vid: u16,
+) -> Result<(), String> {
+    let mut sock = NetlinkSocket::open_command()?;
+    sock.delete_tc_vlan_xlate_on(ifname, internal_vid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,5 +1666,240 @@ mod tests {
             }
             _ => panic!("expected NewRoute with RTA_NH_ID"),
         }
+    }
+
+    #[test]
+    fn builds_tc_clsact_qdisc_msg() {
+        let msg = build_tc_clsact_qdisc_msg(42, 7);
+        assert_eq!(msg.len() % 4, 0);
+
+        let hdr = read_struct::<NlMsgHdr>(&msg).unwrap();
+        assert_eq!(hdr.nlmsg_len as usize, msg.len());
+        assert_eq!(hdr.nlmsg_type, RTM_NEWQDISC);
+        assert_eq!(
+            hdr.nlmsg_flags,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
+        assert_eq!(hdr.nlmsg_seq, 7);
+        assert_eq!(hdr.nlmsg_pid, 0);
+
+        let tc_off = std::mem::size_of::<NlMsgHdr>();
+        let tc = read_struct::<TcMsg>(&msg[tc_off..]).unwrap();
+        assert_eq!(tc.tcm_family, 0);
+        assert_eq!(tc.tcm_ifindex, 42);
+        assert_eq!(tc.tcm_handle, TC_H_CLSACT_HANDLE);
+        assert_eq!(tc.tcm_parent, TC_H_CLSACT);
+        assert_eq!(tc.tcm_info, 0);
+
+        let attr_off = tc_off + std::mem::size_of::<TcMsg>();
+        let raw_attr = read_struct::<RtAttr>(&msg[attr_off..]).unwrap();
+        assert_eq!(raw_attr.rta_len, (4 + b"clsact\0".len()) as u16);
+        assert_eq!(raw_attr.rta_type, TCA_KIND);
+
+        let attrs = iter_attrs(&msg[attr_off..]);
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].0, TCA_KIND);
+        assert_eq!(attrs[0].1, b"clsact\0");
+    }
+
+    #[test]
+    fn builds_tc_vlan_xlate_filter_msg_pop_and_modify() {
+        // Case 1: external_vid == 0 -> POP
+        let pop_msg = build_tc_vlan_xlate_filter_msg(42, 3672, 0, 11);
+        assert_eq!(pop_msg.len() % 4, 0);
+
+        let hdr = read_struct::<NlMsgHdr>(&pop_msg).unwrap();
+        assert_eq!(hdr.nlmsg_len as usize, pop_msg.len());
+        assert_eq!(hdr.nlmsg_type, RTM_NEWTFILTER);
+        assert_eq!(
+            hdr.nlmsg_flags,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
+        assert_eq!(hdr.nlmsg_seq, 11);
+
+        let tc_off = std::mem::size_of::<NlMsgHdr>();
+        let tc = read_struct::<TcMsg>(&pop_msg[tc_off..]).unwrap();
+        assert_eq!(tc.tcm_ifindex, 42);
+        assert_eq!(tc.tcm_handle, 3672);
+        assert_eq!(tc.tcm_parent, TC_H_MIN_INGRESS);
+        assert_eq!(tc.tcm_info, (10u32 << 16) | (ETH_P_8021Q.to_be() as u32));
+
+        let attr_off = tc_off + std::mem::size_of::<TcMsg>();
+        let top_attrs = iter_attrs(&pop_msg[attr_off..]);
+        assert_eq!(top_attrs.len(), 2);
+        assert_eq!(top_attrs[0], (TCA_KIND, &b"flower\0"[..]));
+        assert_eq!(top_attrs[1].0, TCA_OPTIONS);
+
+        // Verify raw NLA_F_NESTED flag on TCA_OPTIONS
+        let kind_padded = align4(4 + b"flower\0".len());
+        let raw_opts_hdr = read_struct::<RtAttr>(&pop_msg[attr_off + kind_padded..]).unwrap();
+        assert_eq!(raw_opts_hdr.rta_type, TCA_OPTIONS | NLA_F_NESTED);
+
+        let opts_attrs = iter_attrs(top_attrs[1].1);
+        assert_eq!(opts_attrs.len(), 3);
+        assert_eq!(
+            opts_attrs[0],
+            (TCA_FLOWER_KEY_ETH_TYPE, &ETH_P_8021Q.to_be().to_ne_bytes()[..])
+        );
+        assert_eq!(
+            opts_attrs[1],
+            (TCA_FLOWER_KEY_VLAN_ID, &3672u16.to_ne_bytes()[..])
+        );
+        assert_eq!(opts_attrs[2].0, TCA_FLOWER_ACT);
+
+        let act_list = iter_attrs(opts_attrs[2].1);
+        assert_eq!(act_list.len(), 1);
+        assert_eq!(act_list[0].0, 1);
+
+        let act_attrs = iter_attrs(act_list[0].1);
+        assert_eq!(act_attrs.len(), 2);
+        assert_eq!(act_attrs[0], (TCA_ACT_KIND, &b"vlan\0"[..]));
+        assert_eq!(act_attrs[1].0, TCA_ACT_OPTIONS);
+
+        let vlan_attrs = iter_attrs(act_attrs[1].1);
+        assert_eq!(vlan_attrs.len(), 1);
+        assert_eq!(vlan_attrs[0].0, TCA_VLAN_PARMS);
+        assert_eq!(vlan_attrs[0].1.len(), std::mem::size_of::<TcVlan>());
+        let parms = read_struct::<TcVlan>(vlan_attrs[0].1).unwrap();
+        assert_eq!(parms.action, TC_ACT_PIPE);
+        assert_eq!(parms.v_action, TCA_VLAN_ACT_POP);
+
+        // Case 2: external_vid == 100 -> MODIFY + TCA_VLAN_PUSH_VLAN_ID
+        let mod_msg = build_tc_vlan_xlate_filter_msg(42, 3731, 100, 12);
+        assert_eq!(mod_msg.len() % 4, 0);
+
+        let mod_hdr = read_struct::<NlMsgHdr>(&mod_msg).unwrap();
+        assert_eq!(mod_hdr.nlmsg_len as usize, mod_msg.len());
+        assert_eq!(mod_hdr.nlmsg_type, RTM_NEWTFILTER);
+        assert_eq!(mod_hdr.nlmsg_seq, 12);
+
+        let mod_tc = read_struct::<TcMsg>(&mod_msg[tc_off..]).unwrap();
+        assert_eq!(mod_tc.tcm_ifindex, 42);
+        assert_eq!(mod_tc.tcm_handle, 3731);
+        assert_eq!(mod_tc.tcm_parent, TC_H_MIN_INGRESS);
+        assert_eq!(mod_tc.tcm_info, (10u32 << 16) | (ETH_P_8021Q.to_be() as u32));
+
+        let mod_top = iter_attrs(&mod_msg[attr_off..]);
+        let mod_opts = iter_attrs(mod_top[1].1);
+        assert_eq!(
+            mod_opts[1],
+            (TCA_FLOWER_KEY_VLAN_ID, &3731u16.to_ne_bytes()[..])
+        );
+        let mod_act_list = iter_attrs(mod_opts[2].1);
+        let mod_act_attrs = iter_attrs(mod_act_list[0].1);
+        let mod_vlan_attrs = iter_attrs(mod_act_attrs[1].1);
+        assert_eq!(mod_vlan_attrs.len(), 2);
+        assert_eq!(mod_vlan_attrs[0].0, TCA_VLAN_PARMS);
+        let mod_parms = read_struct::<TcVlan>(mod_vlan_attrs[0].1).unwrap();
+        assert_eq!(mod_parms.action, TC_ACT_PIPE);
+        assert_eq!(mod_parms.v_action, TCA_VLAN_ACT_MODIFY);
+        assert_eq!(
+            mod_vlan_attrs[1],
+            (TCA_VLAN_PUSH_VLAN_ID, &100u16.to_ne_bytes()[..])
+        );
+    }
+
+    #[test]
+    fn parses_tc_delqdisc_and_deltfilter_as_tc_changed() {
+        let mut ifmap = BTreeMap::new();
+        let mut vrfmap = BTreeMap::new();
+
+        let make_tc_body = |ifindex: i32| {
+            let mut body = vec![0u8; std::mem::size_of::<TcMsg>()];
+            body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+            body
+        };
+
+        let msg1 = wrap_nlmsg(RTM_DELQDISC, &make_tc_body(42));
+        let msg2 = wrap_nlmsg(RTM_DELTFILTER, &make_tc_body(87));
+        let msg3 = wrap_nlmsg(RTM_DELQDISC, &make_tc_body(0));
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&msg1);
+        combined.extend_from_slice(&msg2);
+        combined.extend_from_slice(&msg3);
+
+        let (events, done) = parse_netlink_buffer(&combined, &mut ifmap, &mut vrfmap).unwrap();
+        assert!(!done);
+        assert_eq!(
+            events,
+            vec![
+                NetlinkEvent::TcChanged { ifindex: 42 },
+                NetlinkEvent::TcChanged { ifindex: 87 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_af_bridge_dellink_single_and_range() {
+        let mut ifmap = BTreeMap::new();
+        ifmap.insert(49, "swp31s1".to_string());
+        let mut vrfmap = BTreeMap::new();
+
+        let mut body = vec![0u8; std::mem::size_of::<IfInfoMsg>()];
+        body[0] = AF_BRIDGE;
+        body[4..8].copy_from_slice(&49i32.to_ne_bytes());
+
+        let mut af_spec = Vec::new();
+        // Single VID 1 (PVID + UNTAGGED)
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&(BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED).to_ne_bytes());
+        v1.extend_from_slice(&1u16.to_ne_bytes());
+        push_attr(&mut af_spec, IFLA_BRIDGE_VLAN_INFO, &v1);
+
+        // Range VID 10..=12
+        let mut r_beg = Vec::new();
+        r_beg.extend_from_slice(&BRIDGE_VLAN_INFO_RANGE_BEGIN.to_ne_bytes());
+        r_beg.extend_from_slice(&10u16.to_ne_bytes());
+        push_attr(&mut af_spec, IFLA_BRIDGE_VLAN_INFO, &r_beg);
+        let mut r_end = Vec::new();
+        r_end.extend_from_slice(&BRIDGE_VLAN_INFO_RANGE_END.to_ne_bytes());
+        r_end.extend_from_slice(&12u16.to_ne_bytes());
+        push_attr(&mut af_spec, IFLA_BRIDGE_VLAN_INFO, &r_end);
+
+        push_attr(&mut body, IFLA_AF_SPEC | NLA_F_NESTED, &af_spec);
+        let msg = wrap_nlmsg(RTM_DELLINK, &body);
+
+        let (events, _) = parse_netlink_buffer(&msg, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(
+            events,
+            vec![NetlinkEvent::BridgeVlanDel {
+                ifname: "swp31s1".to_string(),
+                vids: vec![
+                    BridgeVid::try_new(1).unwrap(),
+                    BridgeVid::try_new(10).unwrap(),
+                    BridgeVid::try_new(11).unwrap(),
+                    BridgeVid::try_new(12).unwrap(),
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn builds_tc_vlan_xlate_del_message() {
+        let msg = build_tc_vlan_xlate_del_msg(49, 3727, 7);
+        let hdr = read_struct::<NlMsgHdr>(&msg).unwrap();
+        assert_eq!(hdr.nlmsg_len as usize, msg.len());
+        assert_eq!(hdr.nlmsg_type, RTM_DELTFILTER);
+        assert_eq!(hdr.nlmsg_flags, NLM_F_REQUEST | NLM_F_ACK);
+        assert_eq!(hdr.nlmsg_seq, 7);
+
+        let tc = read_struct::<TcMsg>(&msg[std::mem::size_of::<NlMsgHdr>()..]).unwrap();
+        assert_eq!(tc.tcm_ifindex, 49);
+        assert_eq!(tc.tcm_handle, 3727);
+        assert_eq!(tc.tcm_parent, TC_H_MIN_INGRESS);
+        assert_eq!(tc.tcm_info, (10u32 << 16) | (ETH_P_8021Q.to_be() as u32));
+    }
+
+    #[test]
+    fn open_command_creates_reusable_netlink_socket() {
+        let mut sock = NetlinkSocket::open_command().expect("open_command should succeed");
+        let s1 = sock.next_seq();
+        let s2 = sock.next_seq();
+        assert_eq!(s1 + 1, s2);
+        let err = sock
+            .delete_tc_vlan_xlate_on("nonexistent-lypy-if0", 3731)
+            .unwrap_err();
+        assert!(err.contains("if_nametoindex"));
     }
 }

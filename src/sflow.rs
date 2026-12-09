@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::num::NonZeroU32;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -466,6 +467,18 @@ fn bind_socket_to_device(_sock: &UdpSocket, _ifname: &str) -> Result<(), String>
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundVrfDevice {
+    pub name: String,
+    pub ifindex: NonZeroU32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SflowAgentContext {
+    pub agent_ip: IpAddr,
+    pub vrf_ifindex: Option<NonZeroU32>,
+}
+
 pub struct SflowExporter {
     config: SflowConfig,
     started_at: Instant,
@@ -474,7 +487,8 @@ pub struct SflowExporter {
     cntr_seq_by_ifindex: BTreeMap<u32, u32>,
     sock_v4: Option<UdpSocket>,
     sock_v6: Option<UdpSocket>,
-    bound_vrf: Option<String>,
+    bound_vrf: Option<BoundVrfDevice>,
+    bind_device: fn(&UdpSocket, &str) -> Result<(), String>,
 }
 
 impl SflowExporter {
@@ -488,6 +502,7 @@ impl SflowExporter {
             sock_v4: None,
             sock_v6: None,
             bound_vrf: None,
+            bind_device: bind_socket_to_device,
         }
     }
 
@@ -499,40 +514,86 @@ impl SflowExporter {
         self.started_at.elapsed().as_millis().min(u32::MAX as u128) as u32
     }
 
-    fn ensure_sockets(&mut self) -> Result<(), String> {
-        if self.bound_vrf.as_deref() == Some(self.config.agent.as_str())
-            && (self.sock_v4.is_some() || self.sock_v6.is_some())
+    pub fn ensure_sockets(&mut self, vrf_ifindex: Option<NonZeroU32>) -> Result<(), String> {
+        let need_v4 = self.config.collectors.iter().any(|c| c.is_ipv4());
+        let need_v6 = self.config.collectors.iter().any(|c| c.is_ipv6());
+
+        if self.config.agent.is_empty() {
+            if self.bound_vrf.is_none()
+                && (!need_v4 || self.sock_v4.is_some())
+                && (!need_v6 || self.sock_v6.is_some())
+            {
+                return Ok(());
+            }
+            self.sock_v4 = None;
+            self.sock_v6 = None;
+            self.bound_vrf = None;
+            if need_v4 {
+                let s = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp4 bind: {}", e))?;
+                s.set_nonblocking(true).map_err(|e| format!("udp4 nonblock: {}", e))?;
+                self.sock_v4 = Some(s);
+            }
+            if need_v6 {
+                let s = UdpSocket::bind("[::]:0").map_err(|e| format!("udp6 bind: {}", e))?;
+                s.set_nonblocking(true).map_err(|e| format!("udp6 nonblock: {}", e))?;
+                self.sock_v6 = Some(s);
+            }
+            return Ok(());
+        }
+
+        let Some(ifindex) = vrf_ifindex else {
+            self.sock_v4 = None;
+            self.sock_v6 = None;
+            self.bound_vrf = None;
+            return Ok(());
+        };
+
+        if self
+            .bound_vrf
+            .as_ref()
+            .is_some_and(|b| b.name == self.config.agent && b.ifindex == ifindex)
+            && (!need_v4 || self.sock_v4.is_some())
+            && (!need_v6 || self.sock_v6.is_some())
         {
             return Ok(());
         }
-        let need_v4 = self.config.collectors.iter().any(|c| c.is_ipv4());
-        let need_v6 = self.config.collectors.iter().any(|c| c.is_ipv6());
+
+        self.sock_v4 = None;
+        self.sock_v6 = None;
+        self.bound_vrf = None;
 
         let mut new_v4 = None;
         let mut new_v6 = None;
         if need_v4 {
             let s = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp4 bind: {}", e))?;
             s.set_nonblocking(true).map_err(|e| format!("udp4 nonblock: {}", e))?;
-            bind_socket_to_device(&s, &self.config.agent)?;
+            (self.bind_device)(&s, &self.config.agent)?;
             new_v4 = Some(s);
         }
         if need_v6 {
             let s = UdpSocket::bind("[::]:0").map_err(|e| format!("udp6 bind: {}", e))?;
             s.set_nonblocking(true).map_err(|e| format!("udp6 nonblock: {}", e))?;
-            bind_socket_to_device(&s, &self.config.agent)?;
+            (self.bind_device)(&s, &self.config.agent)?;
             new_v6 = Some(s);
         }
         self.sock_v4 = new_v4;
         self.sock_v6 = new_v6;
-        self.bound_vrf = Some(self.config.agent.clone());
+        self.bound_vrf = Some(BoundVrfDevice {
+            name: self.config.agent.clone(),
+            ifindex,
+        });
         Ok(())
     }
 
-    fn send_datagrams(&mut self, datagrams: &[Vec<u8>]) -> Result<usize, String> {
+    fn send_datagrams(
+        &mut self,
+        vrf_ifindex: Option<NonZeroU32>,
+        datagrams: &[Vec<u8>],
+    ) -> Result<usize, String> {
         if datagrams.is_empty() || self.config.collectors.is_empty() {
             return Ok(0);
         }
-        self.ensure_sockets()?;
+        self.ensure_sockets(vrf_ifindex)?;
         let mut sent = 0usize;
         for dgram in datagrams {
             for &collector in &self.config.collectors {
@@ -552,7 +613,7 @@ impl SflowExporter {
 
     pub fn export_flow_samples(
         &mut self,
-        agent_ip: IpAddr,
+        agent: SflowAgentContext,
         packets: Vec<RawSampledPacket>,
         port_ifindex: &BTreeMap<LogicalPort, u32>,
         vlan_actions: &BTreeMap<(LogicalPort, u16), VlanNormalizeAction>,
@@ -593,19 +654,19 @@ impl SflowExporter {
         }
         let uptime = self.uptime_ms();
         let dgrams = batch_datagrams(
-            agent_ip,
+            agent.agent_ip,
             0,
             &mut self.datagram_seq,
             uptime,
             &encoded,
             MAX_DATAGRAM_BYTES,
         );
-        self.send_datagrams(&dgrams)
+        self.send_datagrams(agent.vrf_ifindex, &dgrams)
     }
 
     pub fn export_counter_samples(
         &mut self,
-        agent_ip: IpAddr,
+        agent: SflowAgentContext,
         snapshots: &[PortCounterSnapshot],
     ) -> Result<usize, String> {
         if snapshots.is_empty() || !self.config.has_collectors() || self.config.polling_secs == 0 {
@@ -619,14 +680,14 @@ impl SflowExporter {
         }
         let uptime = self.uptime_ms();
         let dgrams = batch_datagrams(
-            agent_ip,
+            agent.agent_ip,
             0,
             &mut self.datagram_seq,
             uptime,
             &encoded,
             MAX_DATAGRAM_BYTES,
         );
-        self.send_datagrams(&dgrams)
+        self.send_datagrams(agent.vrf_ifindex, &dgrams)
     }
 }
 
@@ -805,5 +866,89 @@ sflow {
         );
         assert_eq!(u32::from_be_bytes(dg6[4..8].try_into().unwrap()), 2);
         assert_eq!(dg6.len(), 40 + (8 + 32 + 8 + 16 + 20));
+    }
+
+    #[test]
+    fn rebinds_sockets_when_vrf_ifindex_changes_and_drops_on_none() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static BIND_CALLS: RefCell<Vec<(u16, String)>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record_bind(sock: &UdpSocket, ifname: &str) -> Result<(), String> {
+            let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+            BIND_CALLS.with(|c| c.borrow_mut().push((port, ifname.to_string())));
+            Ok(())
+        }
+        BIND_CALLS.with(|c| c.borrow_mut().clear());
+
+        let cfg = SflowConfig {
+            agent: "internet".to_string(),
+            collectors: vec![SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2a0a, 0x7700, 0, 0, 0, 0, 0, 0x3)),
+                6343,
+            )],
+            ..SflowConfig::default()
+        };
+        let mut exp = SflowExporter::new(cfg);
+        exp.bind_device = record_bind;
+
+        let idx10 = NonZeroU32::new(10).unwrap();
+        let idx42 = NonZeroU32::new(42).unwrap();
+
+        // 1. Initial bind on VRF ifindex 10
+        exp.ensure_sockets(Some(idx10)).unwrap();
+        assert_eq!(
+            exp.bound_vrf,
+            Some(BoundVrfDevice {
+                name: "internet".to_string(),
+                ifindex: idx10,
+            })
+        );
+        let p1 = exp.sock_v6.as_ref().unwrap().local_addr().unwrap().port();
+        assert_eq!(BIND_CALLS.with(|c| c.borrow().len()), 1);
+
+        // 2. Same (name, ifindex) reuses existing socket without rebinding
+        exp.ensure_sockets(Some(idx10)).unwrap();
+        assert_eq!(exp.sock_v6.as_ref().unwrap().local_addr().unwrap().port(), p1);
+        assert_eq!(BIND_CALLS.with(|c| c.borrow().len()), 1);
+
+        // 3. VRF recreated with new ifindex 42 forces rebind
+        exp.ensure_sockets(Some(idx42)).unwrap();
+        assert_eq!(
+            exp.bound_vrf,
+            Some(BoundVrfDevice {
+                name: "internet".to_string(),
+                ifindex: idx42,
+            })
+        );
+        let p2 = exp.sock_v6.as_ref().unwrap().local_addr().unwrap().port();
+        assert_ne!(p1, p2);
+        assert_eq!(BIND_CALLS.with(|c| c.borrow().len()), 2);
+
+        // 4. VRF deleted (None) drops stale sockets and clears bound_vrf
+        exp.ensure_sockets(None).unwrap();
+        assert!(exp.sock_v4.is_none());
+        assert!(exp.sock_v6.is_none());
+        assert_eq!(exp.bound_vrf, None);
+        assert_eq!(BIND_CALLS.with(|c| c.borrow().len()), 2);
+
+        // 5. VRF recreated again rebinds cleanly
+        exp.ensure_sockets(Some(idx42)).unwrap();
+        assert!(exp.sock_v6.is_some());
+        assert_eq!(BIND_CALLS.with(|c| c.borrow().len()), 3);
+
+        // 6. Empty agent (default VRF) keeps unbound sockets without calling bind_device
+        let default_cfg = SflowConfig {
+            agent: String::new(),
+            collectors: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6343)],
+            ..SflowConfig::default()
+        };
+        let mut default_exp = SflowExporter::new(default_cfg);
+        default_exp.bind_device = record_bind;
+        default_exp.ensure_sockets(None).unwrap();
+        assert!(default_exp.sock_v4.is_some());
+        assert_eq!(default_exp.bound_vrf, None);
+        assert_eq!(BIND_CALLS.with(|c| c.borrow().len()), 3);
     }
 }

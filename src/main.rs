@@ -1,10 +1,14 @@
 #![cfg_attr(not(feature = "openbcm"), allow(dead_code))]
 
 use lypy_switchd::{config, netlink, platform, replay, sdk, state};
-#[cfg(feature = "openbcm")]
-use lypy_switchd::sflow;
 
 use std::env;
+#[cfg(feature = "openbcm")]
+use std::fs;
+#[cfg(feature = "openbcm")]
+use std::os::raw::c_int;
+#[cfg(feature = "openbcm")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "openbcm")]
 use std::mem::{size_of, MaybeUninit};
 use std::path::{Path, PathBuf};
@@ -14,7 +18,7 @@ use std::time::{Duration, Instant};
 use config::RefConfig;
 use netlink::{
     NetlinkSocket, AF_BRIDGE, AF_INET, AF_INET6, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE,
-    RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTMGRP_NEIGH, RTMGRP_NEXTHOP, RTM_GETADDR,
+    RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTMGRP_NEIGH, RTMGRP_NEXTHOP, RTMGRP_TC, RTM_GETADDR,
     RTM_GETLINK, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETROUTE,
 };
 #[cfg(feature = "openbcm")]
@@ -22,9 +26,7 @@ use platform::PlatformManager;
 use platform::{discover_base_mac, format_mac, parse_mac_str};
 use replay::load_snapshot_events;
 #[cfg(feature = "openbcm")]
-use sdk::{ffi, BcmBackend, DataplaneBackend};
-#[cfg(feature = "openbcm")]
-use sflow::{RawSampledPacket, SflowConfig, SflowExporter};
+use sdk::{ffi, BcmBackend};
 use sdk::DryRunBackend;
 use state::SwitchReconciler;
 
@@ -73,6 +75,56 @@ fn print_sizes() {
     println!("=== Linked OpenBCM SDK Symbols ({}) ===", BcmBackend::symbol_table().len());
     for (name, addr) in BcmBackend::symbol_table() {
         println!("  {}=0x{:x}", name, addr);
+    }
+}
+
+#[cfg(feature = "openbcm")]
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "openbcm")]
+extern "C" fn handle_shutdown_signal(_sig: c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+#[cfg(feature = "openbcm")]
+unsafe extern "C" {
+    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+}
+
+fn run_check_drift(
+    running_bcm: &Path,
+    devlink_conf: &Path,
+    interfaces: &Path,
+) -> i32 {
+    match config::check_breakout_drift(running_bcm, devlink_conf, interfaces) {
+        Ok(drifts) if drifts.is_empty() => {
+            println!(
+                "check-drift: OK ({} matches {} and {})",
+                running_bcm.display(),
+                devlink_conf.display(),
+                interfaces.display()
+            );
+            0
+        }
+        Ok(drifts) => {
+            eprintln!(
+                "ERROR: breakout/speed drift detected between {} and {}/{}:",
+                running_bcm.display(),
+                devlink_conf.display(),
+                interfaces.display()
+            );
+            for d in &drifts {
+                eprintln!(
+                    "  cage {:>2}: running=({}, {}G) desired=({}, {}G)",
+                    d.cage, d.running.0, d.running.1, d.desired.0, d.desired.1
+                );
+            }
+            10
+        }
+        Err(e) => {
+            eprintln!("ERROR: --check-drift validation failed: {}", e);
+            10
+        }
     }
 }
 
@@ -195,6 +247,7 @@ fn run_live_dry_run(ref_dir: &Path, override_base_mac: Option<[u8; 6]>, duration
 
     let groups = RTMGRP_LINK
         | RTMGRP_NEIGH
+        | RTMGRP_TC
         | RTMGRP_IPV4_IFADDR
         | RTMGRP_IPV6_IFADDR
         | RTMGRP_IPV4_ROUTE
@@ -266,10 +319,199 @@ fn run_live(_ref_dir: &Path, _override_base_mac: Option<[u8; 6]>) -> Result<(), 
 }
 
 #[cfg(feature = "openbcm")]
+fn write_active_bcm_config(ref_dir: &Path, cfg: &RefConfig) -> Result<PathBuf, String> {
+    let run_dir = Path::new("/run/lypy-switchd");
+    fs::create_dir_all(run_dir)
+        .map_err(|e| format!("create {}: {}", run_dir.display(), e))?;
+    let active_text = match &cfg.generated_bcm_text {
+        Some(gen_text) => gen_text.clone(),
+        None => {
+            let src_path = ref_dir.join("etc/lypy-switchd/config.bcm");
+            fs::read_to_string(&src_path)
+                .map_err(|e| format!("read {}: {}", src_path.display(), e))?
+        }
+    };
+    let tmp_path = run_dir.join("config.bcm.tmp");
+    let dst_path = run_dir.join("config.bcm");
+    fs::write(&tmp_path, active_text.as_bytes())
+        .map_err(|e| format!("write {}: {}", tmp_path.display(), e))?;
+    fs::rename(&tmp_path, &dst_path)
+        .map_err(|e| format!("rename {} -> {}: {}", tmp_path.display(), dst_path.display(), e))?;
+    Ok(dst_path)
+}
+
+#[cfg(feature = "openbcm")]
+mod readiness {
+    use std::path::Path;
+    use std::sync::mpsc::Receiver;
+    use std::time::{Duration, Instant};
+
+    use lypy_switchd::config::RefConfig;
+    use lypy_switchd::netlink::{
+        NetlinkSocket, AF_BRIDGE, AF_INET, AF_INET6, RTM_GETADDR, RTM_GETLINK,
+        RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETROUTE,
+    };
+    use lypy_switchd::platform;
+    use lypy_switchd::sdk::DataplaneBackend;
+    use lypy_switchd::sflow::{RawSampledPacket, SflowConfig, SflowExporter};
+    use lypy_switchd::state::SwitchReconciler;
+
+    pub struct LiveReadinessGate {
+        _private: (),
+    }
+
+    pub struct BootstrappedGate {
+        _private: (),
+    }
+
+    pub struct SnapshotAppliedGate {
+        _private: (),
+    }
+
+    pub struct StatsSyncedGate {
+        _private: (),
+    }
+
+    pub struct LiveReadyToken {
+        _private: (),
+    }
+
+    pub struct SflowRuntime {
+        pub rx: Option<Receiver<RawSampledPacket>>,
+        pub exporter: SflowExporter,
+        pub poll_interval: Duration,
+        pub last_cntr: Instant,
+    }
+
+    impl LiveReadinessGate {
+        pub fn start() -> Self {
+            Self { _private: () }
+        }
+
+        pub fn bootstrap<B: DataplaneBackend>(
+            self,
+            rec: &mut SwitchReconciler,
+            backend: &mut B,
+            cfg: &RefConfig,
+            active_bcm_path: &Path,
+        ) -> Result<BootstrappedGate, String> {
+            rec.bootstrap(backend, cfg, &active_bcm_path.to_string_lossy())
+                .map_err(|e| e.to_string())?;
+            Ok(BootstrappedGate { _private: () })
+        }
+    }
+
+    impl BootstrappedGate {
+        pub fn open_netlink_and_apply_snapshot<B: DataplaneBackend>(
+            self,
+            rec: &mut SwitchReconciler,
+            backend: &mut B,
+            groups: u32,
+        ) -> Result<(SnapshotAppliedGate, NetlinkSocket), String> {
+            let mut nl = NetlinkSocket::open(groups)?;
+            let mut dump_events = Vec::new();
+            dump_events.extend(nl.dump_all(RTM_GETLINK, 0)?);
+            if let Ok(bv_evs) = nl.dump_all(RTM_GETLINK, AF_BRIDGE) {
+                dump_events.extend(bv_evs);
+            }
+            dump_events.extend(nl.dump_all(RTM_GETADDR, 0)?);
+            dump_events.extend(nl.dump_all(RTM_GETNEIGH, 0)?);
+            if let Ok(nh_evs) = nl.dump_all(RTM_GETNEXTHOP, 0) {
+                dump_events.extend(nh_evs);
+            }
+            dump_events.extend(nl.dump_all(RTM_GETROUTE, AF_INET)?);
+            dump_events.extend(nl.dump_all(RTM_GETROUTE, AF_INET6)?);
+            rec.apply_snapshot_events(backend, dump_events)
+                .map_err(|e| e.to_string())?;
+            Ok((SnapshotAppliedGate { _private: () }, nl))
+        }
+
+        #[cfg(test)]
+        pub fn apply_snapshot_for_test<B: DataplaneBackend>(
+            self,
+            rec: &mut SwitchReconciler,
+            backend: &mut B,
+            events: Vec<lypy_switchd::netlink::NetlinkEvent>,
+        ) -> Result<SnapshotAppliedGate, String> {
+            rec.apply_snapshot_events(backend, events)
+                .map_err(|e| e.to_string())?;
+            Ok(SnapshotAppliedGate { _private: () })
+        }
+    }
+
+    impl SnapshotAppliedGate {
+        pub fn sync_links_and_stats<B: DataplaneBackend>(
+            self,
+            rec: &mut SwitchReconciler,
+            backend: &mut B,
+            stats_path: &Path,
+        ) -> Result<StatsSyncedGate, String> {
+            rec.sync_port_links(backend).map_err(|e| e.to_string())?;
+            rec.poll_and_write_port_stats(backend, stats_path)?;
+            Ok(StatsSyncedGate { _private: () })
+        }
+    }
+
+    impl StatsSyncedGate {
+        pub fn init_sflow<B: DataplaneBackend>(
+            self,
+            ref_dir: &Path,
+            backend: &mut B,
+        ) -> Result<(LiveReadyToken, SflowRuntime), String> {
+            let sflow_cfg = SflowConfig::load_default_from_root(ref_dir);
+            println!(
+                "Native sFlow v5: agent={} collectors={:?} sampling={} polling={}s header={}B",
+                sflow_cfg.agent,
+                sflow_cfg.collectors,
+                sflow_cfg.sampling_rate,
+                sflow_cfg.polling_secs,
+                sflow_cfg.header_bytes
+            );
+            let rx = if sflow_cfg.has_collectors() && sflow_cfg.sampling_rate > 0 {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<RawSampledPacket>(4096);
+                backend.register_sflow_rx(0, tx).map_err(|e| e.to_string())?;
+                Some(rx)
+            } else {
+                None
+            };
+            let poll_interval = Duration::from_secs(sflow_cfg.polling_secs.max(1) as u64);
+            let exporter = SflowExporter::new(sflow_cfg);
+            let last_cntr = Instant::now()
+                .checked_sub(poll_interval.saturating_sub(Duration::from_secs(5)))
+                .unwrap_or_else(Instant::now);
+            Ok((
+                LiveReadyToken { _private: () },
+                SflowRuntime {
+                    rx,
+                    exporter,
+                    poll_interval,
+                    last_cntr,
+                },
+            ))
+        }
+    }
+
+    impl LiveReadyToken {
+        pub fn notify_ready(self) {
+            platform::sd_notify_ready();
+        }
+    }
+}
+
+#[cfg(feature = "openbcm")]
 fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), String> {
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+
     let cfg = RefConfig::load_from_dir(ref_dir)?;
+    let active_bcm_path = write_active_bcm_config(ref_dir, &cfg)?;
     let plat = PlatformManager::new("/sys");
     let pstat = plat.init_board()?;
+    let watchdog = plat.arm_watchdog();
     println!("Platform init: {:?}", pstat);
 
     let base_mac = discover_base_mac(override_base_mac);
@@ -277,58 +519,33 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
 
     let mut bcm = BcmBackend::new();
     let mut rec = SwitchReconciler::with_base_mac(0, base_mac, override_base_mac.is_some());
-    let bcm_cfg_path = ref_dir.join("etc/lypy-switchd/config.bcm");
-    rec.bootstrap(&mut bcm, &cfg, &bcm_cfg_path.to_string_lossy())
-        .map_err(|e| e.to_string())?;
+
+    let gate = readiness::LiveReadinessGate::start();
+    let gate = gate.bootstrap(&mut rec, &mut bcm, &cfg, &active_bcm_path)?;
 
     let groups = RTMGRP_LINK
         | RTMGRP_NEIGH
+        | RTMGRP_TC
         | RTMGRP_IPV4_IFADDR
         | RTMGRP_IPV6_IFADDR
         | RTMGRP_IPV4_ROUTE
         | RTMGRP_IPV6_ROUTE
         | RTMGRP_NEXTHOP;
-    let mut nl = NetlinkSocket::open(groups)?;
-    let mut dump_events = Vec::new();
-    dump_events.extend(nl.dump_all(RTM_GETLINK, 0)?);
-    if let Ok(bv_evs) = nl.dump_all(RTM_GETLINK, AF_BRIDGE) {
-        dump_events.extend(bv_evs);
-    }
-    dump_events.extend(nl.dump_all(RTM_GETADDR, 0)?);
-    dump_events.extend(nl.dump_all(RTM_GETNEIGH, 0)?);
-    if let Ok(nh_evs) = nl.dump_all(RTM_GETNEXTHOP, 0) {
-        dump_events.extend(nh_evs);
-    }
-    dump_events.extend(nl.dump_all(RTM_GETROUTE, AF_INET)?);
-    dump_events.extend(nl.dump_all(RTM_GETROUTE, AF_INET6)?);
-    rec.apply_snapshot_events(&mut bcm, dump_events)
-        .map_err(|e| e.to_string())?;
-
-    let sflow_cfg = SflowConfig::load_default_from_root(ref_dir);
-    println!(
-        "Native sFlow v5: agent={} collectors={:?} sampling={} polling={}s header={}B",
-        sflow_cfg.agent,
-        sflow_cfg.collectors,
-        sflow_cfg.sampling_rate,
-        sflow_cfg.polling_secs,
-        sflow_cfg.header_bytes
-    );
-    let sflow_rx = if sflow_cfg.has_collectors() && sflow_cfg.sampling_rate > 0 {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<RawSampledPacket>(4096);
-        bcm.register_sflow_rx(0, tx).map_err(|e| e.to_string())?;
-        Some(rx)
-    } else {
-        None
-    };
-    let sflow_poll_interval = Duration::from_secs(sflow_cfg.polling_secs.max(1) as u64);
-    let mut sflow_exporter = SflowExporter::new(sflow_cfg);
-    let mut last_sflow_cntr = Instant::now()
-        .checked_sub(sflow_poll_interval.saturating_sub(Duration::from_secs(5)))
-        .unwrap_or_else(Instant::now);
+    let (gate, mut nl) = gate.open_netlink_and_apply_snapshot(&mut rec, &mut bcm, groups)?;
 
     let stats_path = Path::new("/run/lypy-switchd/port-stats.json");
+    let gate = gate.sync_links_and_stats(&mut rec, &mut bcm, stats_path)?;
+    let (ready_token, sflow_rt) = gate.init_sflow(ref_dir, &mut bcm)?;
+
+    let sflow_rx = sflow_rt.rx;
+    let sflow_poll_interval = sflow_rt.poll_interval;
+    let mut sflow_exporter = sflow_rt.exporter;
+    let mut last_sflow_cntr = sflow_rt.last_cntr;
+
+    ready_token.notify_ready();
+
     let mut last_tick = Instant::now();
-    loop {
+    while !SHUTDOWN.load(Ordering::Relaxed) {
         match nl.poll_events(200) {
             Ok(evs) => {
                 for ev in evs {
@@ -349,20 +566,26 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
                     Err(_) => break,
                 }
             }
-            if !batch.is_empty()
-                && let Some(agent_ip) = rec.sflow_agent_ip(&sflow_exporter.config().agent)
-            {
-                let ifmap = rec.port_ifindex_map();
-                let vlan_actions = rec.sflow_vlan_actions();
-                let drops = sdk::take_sflow_rx_drops();
-                if let Err(e) = sflow_exporter.export_flow_samples(
-                    agent_ip,
-                    batch,
-                    &ifmap,
-                    &vlan_actions,
-                    drops,
-                ) {
-                    eprintln!("WARN: sFlow flow export error: {}", e);
+            if !batch.is_empty() {
+                if let Some(agent_ctx) = rec.sflow_agent_context(&sflow_exporter.config().agent) {
+                    let ifmap = rec.port_ifindex_map();
+                    let vlan_actions = rec.sflow_vlan_actions();
+                    let drops = sdk::take_sflow_rx_drops();
+                    if let Err(e) = sflow_exporter.export_flow_samples(
+                        agent_ctx,
+                        batch,
+                        &ifmap,
+                        &vlan_actions,
+                        drops,
+                    ) {
+                        eprintln!("WARN: sFlow flow export error: {}", e);
+                    }
+                } else if !sflow_exporter.config().agent.is_empty()
+                    && rec
+                        .sflow_agent_vrf_ifindex(&sflow_exporter.config().agent)
+                        .is_none()
+                {
+                    let _ = sflow_exporter.ensure_sockets(None);
                 }
             }
         }
@@ -370,21 +593,27 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
             && sflow_exporter.config().polling_secs > 0
             && last_sflow_cntr.elapsed() >= sflow_poll_interval
         {
-            if let Some(agent_ip) = rec.sflow_agent_ip(&sflow_exporter.config().agent) {
+            if let Some(agent_ctx) = rec.sflow_agent_context(&sflow_exporter.config().agent) {
                 match rec.collect_sflow_counters(&mut bcm) {
                     Ok(snaps) => {
-                        if let Err(e) = sflow_exporter.export_counter_samples(agent_ip, &snaps) {
+                        if let Err(e) = sflow_exporter.export_counter_samples(agent_ctx, &snaps) {
                             eprintln!("WARN: sFlow counter export error: {}", e);
                         }
                     }
                     Err(e) => eprintln!("WARN: sFlow counter collect error: {}", e),
                 }
+            } else if !sflow_exporter.config().agent.is_empty()
+                && rec
+                    .sflow_agent_vrf_ifindex(&sflow_exporter.config().agent)
+                    .is_none()
+            {
+                let _ = sflow_exporter.ensure_sockets(None);
             }
             last_sflow_cntr = Instant::now();
         }
         if last_tick.elapsed() >= Duration::from_secs(5) {
             let _ = plat.update_thermal_fans();
-            let _ = plat.kick_watchdog();
+            let _ = watchdog.kick();
             let _ = rec.sync_port_links(&mut bcm);
             if let Err(e) = rec.poll_and_write_port_stats(&mut bcm, stats_path) {
                 eprintln!("port stats poll error: {}", e);
@@ -392,6 +621,13 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
             last_tick = Instant::now();
         }
     }
+
+    println!("Received shutdown signal; disarming watchdog, detaching linkscan/RX and destroying KNET netifs...");
+    if let Err(e) = watchdog.disarm() {
+        eprintln!("WARN: failed to disarm CPLD watchdog: {}", e);
+    }
+    bcm.shutdown(0);
+    Ok(())
 }
 
 fn main() {
@@ -404,10 +640,28 @@ fn main() {
     let mut ref_dir = PathBuf::from("/");
     let mut override_base_mac: Option<[u8; 6]> = None;
     let mut duration_secs: u64 = 10;
+    let mut running_bcm_opt: Option<PathBuf> = None;
+    let mut devlink_conf_opt: Option<PathBuf> = None;
+    let mut interfaces_opt: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--ref-dir" && i + 1 < args.len() {
             ref_dir = PathBuf::from(&args[i + 1]);
+            i += 2;
+            continue;
+        }
+        if args[i] == "--running-bcm" && i + 1 < args.len() {
+            running_bcm_opt = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if args[i] == "--devlink-conf" && i + 1 < args.len() {
+            devlink_conf_opt = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if args[i] == "--interfaces" && i + 1 < args.len() {
+            interfaces_opt = Some(PathBuf::from(&args[i + 1]));
             i += 2;
             continue;
         }
@@ -428,6 +682,17 @@ fn main() {
             continue;
         }
         i += 1;
+    }
+
+    if args.iter().any(|a| a == "--check-drift") {
+        let running_bcm = running_bcm_opt
+            .unwrap_or_else(|| ref_dir.join("run/lypy-switchd/config.bcm"));
+        let devlink_conf = devlink_conf_opt
+            .unwrap_or_else(|| ref_dir.join("etc/devlink.conf"));
+        let interfaces = interfaces_opt
+            .unwrap_or_else(|| ref_dir.join("etc/network/interfaces"));
+        let code = run_check_drift(&running_bcm, &devlink_conf, &interfaces);
+        process::exit(code);
     }
 
     if args.iter().any(|a| a == "--dry-run") {
@@ -455,7 +720,47 @@ fn main() {
     }
 
     eprintln!(
-        "Usage: lypy-switchd [--print-sizes | --dry-run --ref-dir <dir> [--base-mac <mac>] | --live --ref-dir <dir> [--base-mac <mac>]]"
+        "Usage: lypy-switchd [--print-sizes | --check-drift [--ref-dir <dir>] [--running-bcm <path>] [--devlink-conf <path>] [--interfaces <path>] | --dry-run --ref-dir <dir> [--base-mac <mac>] | --live --ref-dir <dir> [--base-mac <mac>]]"
     );
     process::exit(2);
+}
+
+#[cfg(all(test, feature = "openbcm"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_gate_creates_stats_and_proc_dev_before_minting_token() {
+        let tmp = std::env::temp_dir().join(format!("lypy-readiness-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("etc/lypy-switchd")).unwrap();
+        fs::create_dir_all(tmp.join("etc/iptables")).unwrap();
+        fs::write(
+            tmp.join("etc/lypy-switchd/config.bcm"),
+            "portmap_68=1:10\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("etc/iptables/rules.v4"), "*filter\nCOMMIT\n").unwrap();
+        fs::write(tmp.join("etc/iptables/rules.v6"), "*filter\nCOMMIT\n").unwrap();
+
+        let cfg = RefConfig::load_from_dir(&tmp).unwrap();
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        let stats_path = tmp.join("run/port-stats.json");
+        let proc_dev_path = tmp.join("run/proc/net/dev");
+        assert!(!stats_path.exists());
+        assert!(!proc_dev_path.exists());
+
+        let gate = readiness::LiveReadinessGate::start();
+        let gate = gate
+            .bootstrap(&mut rec, &mut dry, &cfg, &tmp.join("etc/lypy-switchd/config.bcm"))
+            .unwrap();
+        let gate = gate.apply_snapshot_for_test(&mut rec, &mut dry, Vec::new()).unwrap();
+        let gate = gate.sync_links_and_stats(&mut rec, &mut dry, &stats_path).unwrap();
+        assert!(stats_path.exists(), "port-stats.json must exist before READY=1");
+        assert!(proc_dev_path.exists(), "proc/net/dev must exist before READY=1");
+        let (_token, _sflow_rt) = gate.init_sflow(&tmp, &mut dry).unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

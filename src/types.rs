@@ -5,6 +5,7 @@
 //! are encoded in private-constructor newtypes and disjoint algebraic enums so contradictory
 //! dataplane states cannot be constructed.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU8};
@@ -271,10 +272,11 @@ impl SubifInternalVid {
     }
 }
 
-/// Monotonic injective allocator guaranteeing every routed VLAN subinterface receives a unique SubifInternalVid.
+/// Injective allocator guaranteeing every active routed VLAN subinterface receives a unique SubifInternalVid.
 #[derive(Debug, Clone)]
 pub struct SubifVidAllocator {
     next: u16,
+    freed: BTreeSet<u16>,
 }
 
 impl Default for SubifVidAllocator {
@@ -287,16 +289,27 @@ impl SubifVidAllocator {
     pub const fn new() -> Self {
         Self {
             next: SubifInternalVid::MIN_RAW,
+            freed: BTreeSet::new(),
         }
     }
 
     pub fn alloc(&mut self) -> Result<SubifInternalVid, String> {
+        if let Some(vid) = self.freed.pop_first() {
+            return Ok(SubifInternalVid(vid));
+        }
         if self.next > SubifInternalVid::MAX_RAW {
             return Err("exhausted subinterface internal VLAN pool (3731..=4094)".to_string());
         }
         let vid = SubifInternalVid(self.next);
         self.next += 1;
         Ok(vid)
+    }
+
+    pub fn reclaim(&mut self, vid: SubifInternalVid) {
+        let raw = vid.as_u16();
+        if raw < self.next {
+            self.freed.insert(raw);
+        }
     }
 }
 
@@ -378,7 +391,7 @@ impl PortPvid {
     }
 }
 
-/// Closed set of KNET /proc/bcm/knet/vlan_xlate mappings.
+/// Closed set of Linux `tc` ingress (`clsact` + `cls_flower` + `act_vlan`) RX VLAN translation mappings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KnetVlanMapping {
     UntaggedPort(PortInternalVid),
@@ -386,6 +399,7 @@ pub enum KnetVlanMapping {
         internal: SubifInternalVid,
         external: ExternalVid,
     },
+    BridgeUntaggedPvid(BridgeVid),
 }
 
 impl KnetVlanMapping {
@@ -393,6 +407,7 @@ impl KnetVlanMapping {
         match self {
             KnetVlanMapping::UntaggedPort(v) => v.as_u16(),
             KnetVlanMapping::Subinterface { internal, .. } => internal.as_u16(),
+            KnetVlanMapping::BridgeUntaggedPvid(v) => v.as_u16(),
         }
     }
 
@@ -400,6 +415,7 @@ impl KnetVlanMapping {
         match self {
             KnetVlanMapping::UntaggedPort(_) => 0,
             KnetVlanMapping::Subinterface { external, .. } => external.as_u16(),
+            KnetVlanMapping::BridgeUntaggedPvid(_) => 0,
         }
     }
 }
@@ -1119,14 +1135,39 @@ impl FieldGroupId {
     ];
 }
 
+/// Validated IFP CoPP policer parameters (non-zero rate and burst in packets/sec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PolicerSpec {
+    rate_pps: NonZeroU32,
+    burst_pps: NonZeroU32,
+}
+
+impl PolicerSpec {
+    pub fn new(rate_pps: u32, burst_pps: Option<u32>) -> Option<Self> {
+        let rate = NonZeroU32::new(rate_pps)?;
+        let burst = burst_pps.and_then(NonZeroU32::new).unwrap_or(rate);
+        Some(Self {
+            rate_pps: rate,
+            burst_pps: burst,
+        })
+    }
+
+    pub const fn rate_pps(&self) -> NonZeroU32 {
+        self.rate_pps
+    }
+
+    pub const fn burst_pps(&self) -> NonZeroU32 {
+        self.burst_pps
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldActionKind {
     Drop,
     CopyToCpu,
     SetClass(u32),
     Police {
-        rate_pps: u32,
-        burst_pps: u32,
+        policer: Option<PolicerSpec>,
         class_id: Option<u32>,
     },
     Accept,
@@ -1141,9 +1182,11 @@ pub enum FieldActionKind {
 /// let _ = FieldRule::Ipv6Sec {
 ///     in_port: None,
 ///     src_ip: Some((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED)),
+///     dst_ip6: None,
 ///     ip_proto: None,
 ///     l4_src_port: None,
 ///     l4_dst_port: None,
+///     icmp_type_code: None,
 ///     action: FieldActionKind::Drop,
 /// };
 /// ```
@@ -1152,17 +1195,21 @@ pub enum FieldRule {
     Ipv4Sec {
         in_port: Option<LogicalPort>,
         src_ip: Option<(Ipv4Addr, Ipv4Addr)>,
+        dst_ip: Option<(Ipv4Addr, Ipv4Addr)>,
         ip_proto: Option<u8>,
         l4_src_port: Option<(u16, u16)>,
         l4_dst_port: Option<(u16, u16)>,
+        icmp_type_code: Option<(u16, u16)>,
         action: FieldActionKind,
     },
     Ipv6Sec {
         in_port: Option<LogicalPort>,
         src_ip6: Option<(Ipv6Addr, Ipv6Addr)>,
+        dst_ip6: Option<(Ipv6Addr, Ipv6Addr)>,
         ip_proto: Option<u8>,
         l4_src_port: Option<(u16, u16)>,
         l4_dst_port: Option<(u16, u16)>,
+        icmp_type_code: Option<(u16, u16)>,
         action: FieldActionKind,
     },
     ControlPlane {
@@ -1170,6 +1217,7 @@ pub enum FieldRule {
         ip_proto: Option<u8>,
         l4_src_port: Option<(u16, u16)>,
         l4_dst_port: Option<(u16, u16)>,
+        icmp_type_code: Option<(u16, u16)>,
         action: FieldActionKind,
     },
     L2Ebtables {
@@ -1305,5 +1353,45 @@ mod tests {
         assert_eq!(classify_ip("fe80::1".parse().unwrap()), IpClass::V6LinkLocal);
         assert_eq!(classify_ip("ff02::1".parse().unwrap()), IpClass::Multicast);
         assert_eq!(classify_ip("2001:db8::1".parse().unwrap()), IpClass::GlobalUnicast);
+    }
+
+    #[test]
+    fn knet_vlan_mapping_bridge_untagged_pvid_pops_tag() {
+        let mapping = KnetVlanMapping::BridgeUntaggedPvid(BridgeVid::try_new(1122).unwrap());
+        assert_eq!(mapping.internal_vid(), 1122);
+        assert_eq!(mapping.external_vid(), 0);
+    }
+
+    #[test]
+    fn policer_spec_enforces_nonzero_rate_and_burst_defaults() {
+        assert!(PolicerSpec::new(0, None).is_none());
+        assert!(PolicerSpec::new(0, Some(100)).is_none());
+
+        let p_default = PolicerSpec::new(250, None).unwrap();
+        assert_eq!(p_default.rate_pps().get(), 250);
+        assert_eq!(p_default.burst_pps().get(), 250);
+
+        let p_zero_burst = PolicerSpec::new(250, Some(0)).unwrap();
+        assert_eq!(p_zero_burst.rate_pps().get(), 250);
+        assert_eq!(p_zero_burst.burst_pps().get(), 250);
+
+        let p_custom = PolicerSpec::new(400, Some(100)).unwrap();
+        assert_eq!(p_custom.rate_pps().get(), 400);
+        assert_eq!(p_custom.burst_pps().get(), 100);
+    }
+
+    #[test]
+    fn subif_vid_allocator_reuses_reclaimed_ids_in_order() {
+        let mut alloc = SubifVidAllocator::new();
+        let v1 = alloc.alloc().unwrap();
+        let v2 = alloc.alloc().unwrap();
+        let v3 = alloc.alloc().unwrap();
+        assert_eq!((v1.as_u16(), v2.as_u16(), v3.as_u16()), (3731, 3732, 3733));
+
+        alloc.reclaim(v2);
+        alloc.reclaim(v1);
+        assert_eq!(alloc.alloc().unwrap().as_u16(), 3731);
+        assert_eq!(alloc.alloc().unwrap().as_u16(), 3732);
+        assert_eq!(alloc.alloc().unwrap().as_u16(), 3734);
     }
 }
