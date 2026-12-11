@@ -3,10 +3,13 @@
 use lypy_switchd::{config, netlink, platform, replay, sdk, state};
 
 use std::env;
-#[cfg(feature = "openbcm")]
 use std::fs;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
 #[cfg(feature = "openbcm")]
 use std::os::raw::c_int;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(feature = "openbcm")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "openbcm")]
@@ -227,7 +230,7 @@ fn run_dry_run(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(),
     if r.ecmp_groups_count == 0 {
         return Err("expected >=1 ECMP group".to_string());
     }
-    for gid in 2..=5 {
+    for gid in 2..=6 {
         if !r.field_entries_by_gid.contains_key(&gid) {
             return Err(format!("expected Field Processor entries in GID {}", gid));
         }
@@ -423,6 +426,22 @@ mod readiness {
             dump_events.extend(nl.dump_all(RTM_GETROUTE, AF_INET6)?);
             rec.apply_snapshot_events(backend, dump_events)
                 .map_err(|e| e.to_string())?;
+            // Reconcile any pre-existing tc chain 100 ingress filters across all known interfaces
+            // using a dedicated command socket so NLMSG_ERROR on non-clsact devices cannot drop
+            // multicast events queued on the main event socket.
+            let mut tc_nl = NetlinkSocket::open_command()?;
+            let mut ifindexes: Vec<i32> = rec.links.values().map(|l| l.ifindex).filter(|&i| i > 0).collect();
+            ifindexes.sort_unstable();
+            ifindexes.dedup();
+            for ifindex in ifindexes {
+                if let Ok(tc_evs) = tc_nl.dump_tfilters_ingress(ifindex) {
+                    for ev in tc_evs {
+                        if let Err(e) = rec.apply_event(backend, ev) {
+                            eprintln!("WARN: startup tc filter apply error (ifindex={}): {}", ifindex, e);
+                        }
+                    }
+                }
+            }
             Ok((SnapshotAppliedGate { _private: () }, nl))
         }
 
@@ -498,6 +517,165 @@ mod readiness {
     }
 }
 
+struct DiagSocket {
+    path: PathBuf,
+    listener: UnixListener,
+}
+
+impl DiagSocket {
+    fn bind(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+            }
+        }
+        let _ = fs::remove_file(path);
+        let listener = UnixListener::bind(path)
+            .map_err(|e| format!("bind {}: {}", path.display(), e))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 {}: {}", path.display(), e))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking {}: {}", path.display(), e))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            listener,
+        })
+    }
+
+    fn poll_once<B: sdk::DataplaneBackend>(&self, rec: &SwitchReconciler, backend: &mut B, unit: i32) {
+        const MAX_CMDS_PER_TICK: usize = 16;
+        for _ in 0..MAX_CMDS_PER_TICK {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    Self::handle_client(&mut stream, rec, backend, unit);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    eprintln!("WARN: diag.sock accept error: {}", e);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_client<B: sdk::DataplaneBackend>(
+        stream: &mut UnixStream,
+        rec: &SwitchReconciler,
+        backend: &mut B,
+        unit: i32,
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut buf: Vec<u8> = Vec::with_capacity(514);
+        let mut chunk = [0u8; 513];
+        let mut too_long = false;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let slice = &chunk[..n];
+                    if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                        if buf.len() + nl_pos > 512 {
+                            too_long = true;
+                        } else {
+                            buf.extend_from_slice(&slice[..nl_pos]);
+                        }
+                        break;
+                    }
+                    if buf.len() + n > 512 {
+                        too_long = true;
+                        break;
+                    }
+                    buf.extend_from_slice(slice);
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if buf.is_empty() {
+                        let _ = stream.write_all(b"ERROR: read timeout\n");
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let _ = stream.write_all(format!("ERROR: read failed: {}\n", e).as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+            }
+        }
+
+        if too_long {
+            let _ = stream.set_nonblocking(true);
+            let mut drain = [0u8; 256];
+            for _ in 0..16 {
+                match stream.read(&mut drain) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.write_all(b"ERROR: command exceeds 512 bytes\n");
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+
+        let raw = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = stream.write_all(b"ERROR: command is not valid UTF-8\n");
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+        };
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            let _ = stream.write_all(b"ERROR: empty command\n");
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        if cmd.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+            let _ = stream.write_all(b"ERROR: invalid control character in command\n");
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+
+        if cmd == "tc-acl show" {
+            let output = rec.format_tc_acl_show(backend);
+            let _ = stream.write_all(output.as_bytes());
+        } else {
+            match backend.run_diag_cmd_capture(unit, cmd) {
+                Ok(output) => {
+                    let _ = stream.write_all(output.as_bytes());
+                }
+                Err(e) => {
+                    let _ = stream.write_all(format!("ERROR: {}\n", e).as_bytes());
+                }
+            }
+        }
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+}
+
+impl Drop for DiagSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(feature = "openbcm")]
 fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), String> {
     const SIGINT: c_int = 2;
@@ -542,6 +720,7 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
     let mut sflow_exporter = sflow_rt.exporter;
     let mut last_sflow_cntr = sflow_rt.last_cntr;
 
+    let diag_sock = DiagSocket::bind(Path::new("/run/lypy-switchd/diag.sock"))?;
     ready_token.notify_ready();
 
     let mut last_tick = Instant::now();
@@ -558,6 +737,7 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
                 eprintln!("WARN: netlink poll error: {}", e);
             }
         }
+        diag_sock.poll_once(&rec, &mut bcm, 0);
         if let Some(ref rx) = sflow_rx {
             let mut batch = Vec::new();
             while batch.len() < 512 {
@@ -623,6 +803,8 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
     }
 
     println!("Received shutdown signal; disarming watchdog, detaching linkscan/RX and destroying KNET netifs...");
+    drop(diag_sock);
+    let _ = fs::remove_file("/run/lypy-switchd/.diag.tmp");
     if let Err(e) = watchdog.disarm() {
         eprintln!("WARN: failed to disarm CPLD watchdog: {}", e);
     }
@@ -643,6 +825,7 @@ fn main() {
     let mut running_bcm_opt: Option<PathBuf> = None;
     let mut devlink_conf_opt: Option<PathBuf> = None;
     let mut interfaces_opt: Option<PathBuf> = None;
+    let mut check_tc_opt: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--ref-dir" && i + 1 < args.len() {
@@ -665,6 +848,11 @@ fn main() {
             i += 2;
             continue;
         }
+        if args[i] == "--check-tc" && i + 1 < args.len() {
+            check_tc_opt = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        }
         if args[i] == "--base-mac" && i + 1 < args.len() {
             match parse_mac_str(&args[i + 1]) {
                 Some(m) => override_base_mac = Some(m),
@@ -682,6 +870,19 @@ fn main() {
             continue;
         }
         i += 1;
+    }
+
+    if let Some(tc_path) = check_tc_opt {
+        match lypy_switchd::copp::validate_tc_batch_file(&tc_path) {
+            Ok(count) => {
+                println!("TC_BATCH_OK path={} filters={}", tc_path.display(), count);
+                process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("TC_BATCH_ERROR path={}: {}", tc_path.display(), e);
+                process::exit(1);
+            }
+        }
     }
 
     if args.iter().any(|a| a == "--check-drift") {
@@ -761,6 +962,66 @@ mod tests {
         assert!(proc_dev_path.exists(), "proc/net/dev must exist before READY=1");
         let (_token, _sflow_rt) = gate.init_sflow(&tmp, &mut dry).unwrap();
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+
+#[cfg(test)]
+mod diag_socket_tests {
+    use super::*;
+
+    #[test]
+    fn diag_socket_enforces_0600_and_runs_commands() {
+        let tmp = std::env::temp_dir().join(format!("lypy-diag-sock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sock_path = tmp.join("diag.sock");
+
+        let sock = DiagSocket::bind(&sock_path).unwrap();
+        let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "diag.sock mode must be 0600");
+
+        let rec = SwitchReconciler::new(0);
+        let mut dry = DryRunBackend::new();
+        dry.diag_responses
+            .insert("fp show".to_string(), "FP table output\n".to_string());
+
+        let mut c1 = UnixStream::connect(&sock_path).unwrap();
+        c1.write_all(b"  fp show  \n").unwrap();
+        c1.flush().unwrap();
+        sock.poll_once(&rec, &mut dry, 0);
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).unwrap();
+        assert_eq!(resp1, "FP table output\n");
+        assert_eq!(dry.diag_cmds, vec!["fp show".to_string()]);
+
+        let mut c_tc = UnixStream::connect(&sock_path).unwrap();
+        c_tc.write_all(b"tc-acl show\n").unwrap();
+        c_tc.flush().unwrap();
+        sock.poll_once(&rec, &mut dry, 0);
+        let mut resp_tc = String::new();
+        c_tc.read_to_string(&mut resp_tc).unwrap();
+        assert!(resp_tc.contains("No tc chain 100 hardware ACLs installed"), "got: {}", resp_tc);
+
+        let mut c2 = UnixStream::connect(&sock_path).unwrap();
+        c2.write_all(b"   \n").unwrap();
+        c2.flush().unwrap();
+        sock.poll_once(&rec, &mut dry, 0);
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("ERROR: empty command"), "got: {}", resp2);
+
+        let mut c3 = UnixStream::connect(&sock_path).unwrap();
+        let long_cmd = format!("{}\n", "a".repeat(513));
+        c3.write_all(long_cmd.as_bytes()).unwrap();
+        c3.flush().unwrap();
+        sock.poll_once(&rec, &mut dry, 0);
+        let mut resp3 = String::new();
+        c3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.starts_with("ERROR: command exceeds 512 bytes"), "got: {}", resp3);
+
+        drop(sock);
+        assert!(!sock_path.exists(), "diag.sock must be removed on Drop");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

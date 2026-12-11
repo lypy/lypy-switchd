@@ -3,8 +3,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::raw::{c_int, c_uint, c_void};
 
 use crate::types::{
-    BridgeVid, ExternalVid, MultipathBranch, NexthopGroupMember, NexthopId, NexthopSpec,
-    NonEmptyVec, RouteAction, RoutePrefix, UnicastMac,
+    BridgeVid, ExternalVid, L4PortMatch, MultipathBranch, NexthopGroupMember, NexthopId,
+    NexthopSpec, NonEmptyVec, RouteAction, RoutePrefix, TC_ACL_CHAIN, TcFlowerAction,
+    TcFlowerFilter, TcFlowerProto, UnicastMac,
 };
 
 pub const AF_NETLINK: c_int = 16;
@@ -38,6 +39,7 @@ pub const RTM_NEWQDISC: u16 = 36;
 pub const RTM_DELQDISC: u16 = 37;
 pub const RTM_NEWTFILTER: u16 = 44;
 pub const RTM_DELTFILTER: u16 = 45;
+pub const RTM_GETTFILTER: u16 = 46;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
@@ -109,11 +111,49 @@ pub const TC_H_CLSACT_HANDLE: u32 = 0xffff_0000;
 
 pub const TCA_KIND: u16 = 1;
 pub const TCA_OPTIONS: u16 = 2;
+pub const TCA_CHAIN: u16 = 11;
 pub const TCA_FLOWER_ACT: u16 = 3;
 pub const TCA_FLOWER_KEY_ETH_TYPE: u16 = 8;
+pub const TCA_FLOWER_KEY_IP_PROTO: u16 = 9;
+pub const TCA_FLOWER_KEY_IPV4_SRC: u16 = 10;
+pub const TCA_FLOWER_KEY_IPV4_SRC_MASK: u16 = 11;
+pub const TCA_FLOWER_KEY_IPV4_DST: u16 = 12;
+pub const TCA_FLOWER_KEY_IPV4_DST_MASK: u16 = 13;
+pub const TCA_FLOWER_KEY_IPV6_SRC: u16 = 14;
+pub const TCA_FLOWER_KEY_IPV6_SRC_MASK: u16 = 15;
+pub const TCA_FLOWER_KEY_IPV6_DST: u16 = 16;
+pub const TCA_FLOWER_KEY_IPV6_DST_MASK: u16 = 17;
+pub const TCA_FLOWER_KEY_TCP_SRC: u16 = 18;
+pub const TCA_FLOWER_KEY_TCP_DST: u16 = 19;
+pub const TCA_FLOWER_KEY_UDP_SRC: u16 = 20;
+pub const TCA_FLOWER_KEY_UDP_DST: u16 = 21;
+pub const TCA_FLOWER_FLAGS: u16 = 22;
 pub const TCA_FLOWER_KEY_VLAN_ID: u16 = 23;
+pub const TCA_FLOWER_KEY_VLAN_ETH_TYPE: u16 = 25;
+pub const TCA_FLOWER_KEY_TCP_SRC_MASK: u16 = 35;
+pub const TCA_FLOWER_KEY_TCP_DST_MASK: u16 = 36;
+pub const TCA_FLOWER_KEY_UDP_SRC_MASK: u16 = 37;
+pub const TCA_FLOWER_KEY_UDP_DST_MASK: u16 = 38;
+pub const TCA_FLOWER_KEY_ICMPV4_CODE: u16 = 49;
+pub const TCA_FLOWER_KEY_ICMPV4_CODE_MASK: u16 = 50;
+pub const TCA_FLOWER_KEY_ICMPV4_TYPE: u16 = 51;
+pub const TCA_FLOWER_KEY_ICMPV4_TYPE_MASK: u16 = 52;
+pub const TCA_FLOWER_KEY_ICMPV6_CODE: u16 = 53;
+pub const TCA_FLOWER_KEY_ICMPV6_CODE_MASK: u16 = 54;
+pub const TCA_FLOWER_KEY_ICMPV6_TYPE: u16 = 55;
+pub const TCA_FLOWER_KEY_ICMPV6_TYPE_MASK: u16 = 56;
+pub const TCA_FLOWER_IN_HW_COUNT: u16 = 86;
+pub const TCA_FLOWER_KEY_PORT_SRC_MIN: u16 = 87;
+pub const TCA_FLOWER_KEY_PORT_SRC_MAX: u16 = 88;
+pub const TCA_FLOWER_KEY_PORT_DST_MIN: u16 = 89;
+pub const TCA_FLOWER_KEY_PORT_DST_MAX: u16 = 90;
 pub const TCA_ACT_KIND: u16 = 1;
 pub const TCA_ACT_OPTIONS: u16 = 2;
+pub const TCA_GACT_PARMS: u16 = 2;
+pub const TC_ACT_OK: i32 = 0;
+pub const TC_ACT_SHOT: i32 = 2;
+pub const ETH_P_IP: u16 = 0x0800;
+pub const ETH_P_IPV6: u16 = 0x86dd;
 pub const TCA_VLAN_PARMS: u16 = 2;
 pub const TCA_VLAN_PUSH_VLAN_ID: u16 = 3;
 pub const TCA_VLAN_ACT_POP: i32 = 1;
@@ -359,6 +399,13 @@ pub enum NetlinkEvent {
     NewRoute(RouteInfo),
     DelRoute { table: String, prefix: RoutePrefix },
     TcChanged { ifindex: i32 },
+    TcFlowerAdd(TcFlowerFilter),
+    TcFlowerDel {
+        ifindex: i32,
+        chain: u32,
+        pref: u16,
+        handle: u32,
+    },
 }
 
 pub struct NetlinkSocket {
@@ -532,6 +579,58 @@ impl NetlinkSocket {
         Ok(events)
     }
 
+    pub fn dump_tfilters_ingress(&mut self, ifindex: i32) -> Result<Vec<NetlinkEvent>, String> {
+        if ifindex <= 0 {
+            return Ok(Vec::new());
+        }
+        let seq = self.next_seq();
+        let mut msg = Vec::with_capacity(64);
+        let hdr = NlMsgHdr {
+            nlmsg_len: 0,
+            nlmsg_type: RTM_GETTFILTER,
+            nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
+            nlmsg_seq: seq,
+            nlmsg_pid: 0,
+        };
+        let tc = TcMsg {
+            tcm_family: 0,
+            tcm__pad1: 0,
+            tcm__pad2: 0,
+            tcm_ifindex: ifindex,
+            tcm_handle: 0,
+            tcm_parent: TC_H_MIN_INGRESS,
+            tcm_info: 0,
+        };
+        append_nlmsghdr_and_tcmsg(&mut msg, hdr, tc);
+        let total_len = msg.len() as u32;
+        msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+        let n = unsafe { send(self.fd, msg.as_ptr() as *const c_void, msg.len(), 0) };
+        if n < 0 {
+            return Err(format!("send RTM_GETTFILTER failed: {}", std::io::Error::last_os_error()));
+        }
+        let mut events = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let n = unsafe { recv(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
+            if n < 0 {
+                return Err(format!("recv RTM_GETTFILTER failed: {}", std::io::Error::last_os_error()));
+            }
+            let (parsed, done) = match parse_netlink_buffer(
+                &buf[..n as usize],
+                &mut self.ifindex_to_name,
+                &mut self.table_to_vrf,
+            ) {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            events.extend(parsed);
+            if done {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
     pub fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<NetlinkEvent>, String> {
         let mut pfd = PollFd {
             fd: self.fd,
@@ -681,11 +780,11 @@ fn parse_u16_ne(bytes: &[u8]) -> Option<u16> {
 }
 
 fn parse_ip(family: u8, bytes: &[u8]) -> Option<IpAddr> {
-    if family == AF_INET && bytes.len() >= 4 {
+    if family == AF_INET && bytes.len() == 4 {
         Some(IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])))
-    } else if family == AF_INET6 && bytes.len() >= 16 {
+    } else if family == AF_INET6 && bytes.len() == 16 {
         let mut oct = [0u8; 16];
-        oct.copy_from_slice(&bytes[..16]);
+        oct.copy_from_slice(bytes);
         Some(IpAddr::V6(Ipv6Addr::from(oct)))
     } else {
         None
@@ -744,13 +843,29 @@ pub fn parse_netlink_buffer(
                     events.push(ev);
                 }
             }
-            RTM_DELQDISC | RTM_DELTFILTER => {
+            RTM_NEWTFILTER => {
+                if let Some(ev) = parse_tfilter_add(payload) {
+                    events.push(ev);
+                }
+            }
+            RTM_DELQDISC => {
                 if let Some(tc) = read_struct::<TcMsg>(payload) {
                     if tc.tcm_ifindex > 0 {
+                        events.push(NetlinkEvent::TcFlowerDel {
+                            ifindex: tc.tcm_ifindex,
+                            chain: TC_ACL_CHAIN,
+                            pref: 0,
+                            handle: 0,
+                        });
                         events.push(NetlinkEvent::TcChanged {
                             ifindex: tc.tcm_ifindex,
                         });
                     }
+                }
+            }
+            RTM_DELTFILTER => {
+                if let Some(ev) = parse_tfilter_del(payload) {
+                    events.push(ev);
                 }
             }
             _ => {}
@@ -762,6 +877,307 @@ pub fn parse_netlink_buffer(
         buf = &buf[step..];
     }
     Ok((events, done))
+}
+
+fn parse_tc_chain_attr(payload: &[u8]) -> u32 {
+    if payload.len() <= std::mem::size_of::<TcMsg>() {
+        return 0;
+    }
+    for (t, v) in iter_attrs(&payload[std::mem::size_of::<TcMsg>()..]) {
+        if t == TCA_CHAIN && v.len() >= 4 {
+            return u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
+        }
+    }
+    0
+}
+
+fn parse_tfilter_del(payload: &[u8]) -> Option<NetlinkEvent> {
+    let tc = read_struct::<TcMsg>(payload)?;
+    if tc.tcm_ifindex <= 0 {
+        return None;
+    }
+    let chain = parse_tc_chain_attr(payload);
+    let pref = (tc.tcm_info >> 16) as u16;
+    if chain == TC_ACL_CHAIN {
+        return Some(NetlinkEvent::TcFlowerDel {
+            ifindex: tc.tcm_ifindex,
+            chain,
+            pref,
+            handle: tc.tcm_handle,
+        });
+    }
+    // Only replay KNET act_vlan rules when chain 0 pref 0 (flush) or pref 10 is affected;
+    // deleting a chain 0 pref 100 goto jump must not disturb KNET act_vlan.
+    if chain == 0 && (pref == 0 || pref == 10) {
+        return Some(NetlinkEvent::TcChanged {
+            ifindex: tc.tcm_ifindex,
+        });
+    }
+    None
+}
+
+fn parse_tfilter_add(payload: &[u8]) -> Option<NetlinkEvent> {
+    let tc = read_struct::<TcMsg>(payload)?;
+    if tc.tcm_ifindex <= 0 || tc.tcm_handle == 0 || tc.tcm_parent != TC_H_MIN_INGRESS {
+        return None;
+    }
+    let attr_bytes = payload.get(std::mem::size_of::<TcMsg>()..)?;
+    let mut kind = String::new();
+    let mut chain = 0u32;
+    let mut options: Option<&[u8]> = None;
+    for (t, v) in iter_attrs(attr_bytes) {
+        match t {
+            TCA_KIND => kind = parse_cstr(v),
+            TCA_CHAIN if v.len() >= 4 => {
+                chain = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
+            }
+            TCA_OPTIONS => options = Some(v),
+            _ => {}
+        }
+    }
+    if chain != TC_ACL_CHAIN || kind != "flower" {
+        return None;
+    }
+    let opts = options?;
+    let pref = (tc.tcm_info >> 16) as u16;
+    let tc_proto = u16::from_be((tc.tcm_info & 0xffff) as u16);
+
+    let mut eth_type: Option<u16> = match tc_proto {
+        ETH_P_IP => Some(ETH_P_IP),
+        ETH_P_IPV6 => Some(ETH_P_IPV6),
+        _ => None,
+    };
+    let mut vlan_id: Option<u16> = None;
+    let mut vlan_eth_type: Option<u16> = None;
+    let mut ip_proto: Option<u8> = None;
+    let mut src_ip4_val: Option<Ipv4Addr> = None;
+    let mut src_ip4_mask: Option<Ipv4Addr> = None;
+    let mut dst_ip4_val: Option<Ipv4Addr> = None;
+    let mut dst_ip4_mask: Option<Ipv4Addr> = None;
+    let mut src_ip6_val: Option<Ipv6Addr> = None;
+    let mut src_ip6_mask: Option<Ipv6Addr> = None;
+    let mut dst_ip6_val: Option<Ipv6Addr> = None;
+    let mut dst_ip6_mask: Option<Ipv6Addr> = None;
+    let mut src_port_exact: Option<u16> = None;
+    let mut dst_port_exact: Option<u16> = None;
+    let mut src_port_min: Option<u16> = None;
+    let mut src_port_max: Option<u16> = None;
+    let mut dst_port_min: Option<u16> = None;
+    let mut dst_port_max: Option<u16> = None;
+    let mut icmp_type: Option<u8> = None;
+    let mut icmp_type_mask: Option<u8> = None;
+    let mut icmp_code: Option<u8> = None;
+    let mut icmp_code_mask: Option<u8> = None;
+    let mut action: Option<TcFlowerAction> = None;
+    let mut unsupported_attrs: Vec<String> = Vec::new();
+
+    for (t, v) in iter_attrs(opts) {
+        match t {
+            TCA_FLOWER_KEY_ETH_TYPE if v.len() >= 2 => {
+                eth_type = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_VLAN_ID if v.len() >= 2 => {
+                // Linux cls_flower encodes TCA_FLOWER_KEY_VLAN_ID in host endianness.
+                vlan_id = Some(u16::from_ne_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_VLAN_ETH_TYPE if v.len() >= 2 => {
+                vlan_eth_type = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_IP_PROTO if !v.is_empty() => {
+                ip_proto = Some(v[0]);
+            }
+            TCA_FLOWER_KEY_IPV4_SRC if v.len() >= 4 => {
+                src_ip4_val = Some(Ipv4Addr::new(v[0], v[1], v[2], v[3]));
+            }
+            TCA_FLOWER_KEY_IPV4_SRC_MASK if v.len() >= 4 => {
+                src_ip4_mask = Some(Ipv4Addr::new(v[0], v[1], v[2], v[3]));
+            }
+            TCA_FLOWER_KEY_IPV4_DST if v.len() >= 4 => {
+                dst_ip4_val = Some(Ipv4Addr::new(v[0], v[1], v[2], v[3]));
+            }
+            TCA_FLOWER_KEY_IPV4_DST_MASK if v.len() >= 4 => {
+                dst_ip4_mask = Some(Ipv4Addr::new(v[0], v[1], v[2], v[3]));
+            }
+            TCA_FLOWER_KEY_IPV6_SRC if v.len() >= 16 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&v[..16]);
+                src_ip6_val = Some(Ipv6Addr::from(b));
+            }
+            TCA_FLOWER_KEY_IPV6_SRC_MASK if v.len() >= 16 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&v[..16]);
+                src_ip6_mask = Some(Ipv6Addr::from(b));
+            }
+            TCA_FLOWER_KEY_IPV6_DST if v.len() >= 16 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&v[..16]);
+                dst_ip6_val = Some(Ipv6Addr::from(b));
+            }
+            TCA_FLOWER_KEY_IPV6_DST_MASK if v.len() >= 16 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&v[..16]);
+                dst_ip6_mask = Some(Ipv6Addr::from(b));
+            }
+            TCA_FLOWER_KEY_TCP_SRC | TCA_FLOWER_KEY_UDP_SRC if v.len() >= 2 => {
+                src_port_exact = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_TCP_DST | TCA_FLOWER_KEY_UDP_DST if v.len() >= 2 => {
+                dst_port_exact = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_TCP_SRC_MASK | TCA_FLOWER_KEY_UDP_SRC_MASK if v.len() >= 2 => {
+                let mask = u16::from_be_bytes([v[0], v[1]]);
+                if mask != 0xffff {
+                    unsupported_attrs.push(format!("src_port_mask={:#06x}", mask));
+                }
+            }
+            TCA_FLOWER_KEY_TCP_DST_MASK | TCA_FLOWER_KEY_UDP_DST_MASK if v.len() >= 2 => {
+                let mask = u16::from_be_bytes([v[0], v[1]]);
+                if mask != 0xffff {
+                    unsupported_attrs.push(format!("dst_port_mask={:#06x}", mask));
+                }
+            }
+            TCA_FLOWER_KEY_PORT_SRC_MIN if v.len() >= 2 => {
+                src_port_min = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_PORT_SRC_MAX if v.len() >= 2 => {
+                src_port_max = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_PORT_DST_MIN if v.len() >= 2 => {
+                dst_port_min = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_PORT_DST_MAX if v.len() >= 2 => {
+                dst_port_max = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            TCA_FLOWER_KEY_ICMPV4_TYPE | TCA_FLOWER_KEY_ICMPV6_TYPE if !v.is_empty() => {
+                icmp_type = Some(v[0]);
+            }
+            TCA_FLOWER_KEY_ICMPV4_TYPE_MASK | TCA_FLOWER_KEY_ICMPV6_TYPE_MASK if !v.is_empty() => {
+                icmp_type_mask = Some(v[0]);
+            }
+            TCA_FLOWER_KEY_ICMPV4_CODE | TCA_FLOWER_KEY_ICMPV6_CODE if !v.is_empty() => {
+                icmp_code = Some(v[0]);
+            }
+            TCA_FLOWER_KEY_ICMPV4_CODE_MASK | TCA_FLOWER_KEY_ICMPV6_CODE_MASK if !v.is_empty() => {
+                icmp_code_mask = Some(v[0]);
+            }
+            TCA_FLOWER_ACT => {
+                let mut act_count = 0usize;
+                for (_idx, act_entry) in iter_attrs(v) {
+                    act_count += 1;
+                    let mut akind = String::new();
+                    let mut aopts: Option<&[u8]> = None;
+                    for (at, av) in iter_attrs(act_entry) {
+                        match at {
+                            TCA_ACT_KIND => akind = parse_cstr(av),
+                            TCA_ACT_OPTIONS => aopts = Some(av),
+                            _ => {}
+                        }
+                    }
+                    if akind == "gact" {
+                        if let Some(ao) = aopts {
+                            for (gt, gv) in iter_attrs(ao) {
+                                if gt == TCA_GACT_PARMS && gv.len() >= 12 {
+                                    let gact_action = i32::from_ne_bytes([gv[8], gv[9], gv[10], gv[11]]);
+                                    match gact_action {
+                                        TC_ACT_OK => action = Some(TcFlowerAction::Pass),
+                                        TC_ACT_SHOT => action = Some(TcFlowerAction::Drop),
+                                        other => unsupported_attrs.push(format!("gact_action={}", other)),
+                                    }
+                                }
+                            }
+                        } else {
+                            unsupported_attrs.push("gact_missing_options".to_string());
+                        }
+                    } else {
+                        unsupported_attrs.push(format!("action_kind={}", akind));
+                    }
+                }
+                if act_count != 1 {
+                    unsupported_attrs.push(format!("action_count={}", act_count));
+                }
+            }
+            TCA_FLOWER_FLAGS | TCA_FLOWER_IN_HW_COUNT => {}
+            other => {
+                unsupported_attrs.push(format!("flower_attr={}", other));
+            }
+        }
+    }
+
+    let effective_eth = if tc_proto == ETH_P_8021Q || eth_type == Some(ETH_P_8021Q) {
+        vlan_eth_type
+    } else {
+        eth_type
+    };
+    let proto = match effective_eth {
+        Some(ETH_P_IP) => TcFlowerProto::Ipv4,
+        Some(ETH_P_IPV6) => TcFlowerProto::Ipv6,
+        other => {
+            unsupported_attrs.push(format!("eth_type={:?}", other));
+            TcFlowerProto::Ipv4
+        }
+    };
+
+    let l4_src_port = match (src_port_exact, src_port_min, src_port_max) {
+        (Some(p), _, _) => Some(L4PortMatch::Exact(p)),
+        (None, Some(min), Some(max)) => Some(L4PortMatch::Range { min, max }),
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            unsupported_attrs.push("partial_src_port_range".to_string());
+            None
+        }
+        (None, None, None) => None,
+    };
+    let l4_dst_port = match (dst_port_exact, dst_port_min, dst_port_max) {
+        (Some(p), _, _) => Some(L4PortMatch::Exact(p)),
+        (None, Some(min), Some(max)) => Some(L4PortMatch::Range { min, max }),
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            unsupported_attrs.push("partial_dst_port_range".to_string());
+            None
+        }
+        (None, None, None) => None,
+    };
+    let icmp_type_code = match (icmp_type, icmp_code) {
+        (Some(t), Some(c)) => {
+            let tm = icmp_type_mask.unwrap_or(0xff);
+            let cm = icmp_code_mask.unwrap_or(0xff);
+            Some((((u16::from(t)) << 8) | u16::from(c), ((u16::from(tm)) << 8) | u16::from(cm)))
+        }
+        (Some(t), None) => {
+            let tm = icmp_type_mask.unwrap_or(0xff);
+            Some(((u16::from(t)) << 8, (u16::from(tm)) << 8))
+        }
+        (None, Some(c)) => {
+            let cm = icmp_code_mask.unwrap_or(0xff);
+            Some((u16::from(c), u16::from(cm)))
+        }
+        (None, None) => None,
+    };
+
+    let resolved_action = match action {
+        Some(a) => a,
+        None => {
+            unsupported_attrs.push("missing_gact_action".to_string());
+            TcFlowerAction::Drop
+        }
+    };
+
+    Some(NetlinkEvent::TcFlowerAdd(TcFlowerFilter {
+        ifindex: tc.tcm_ifindex,
+        chain,
+        pref,
+        handle: tc.tcm_handle,
+        proto,
+        vlan_id,
+        src_ip4: src_ip4_val.map(|ip| (ip, src_ip4_mask.unwrap_or(Ipv4Addr::from(u32::MAX)))),
+        dst_ip4: dst_ip4_val.map(|ip| (ip, dst_ip4_mask.unwrap_or(Ipv4Addr::from(u32::MAX)))),
+        src_ip6: src_ip6_val.map(|ip| (ip, src_ip6_mask.unwrap_or(Ipv6Addr::from(u128::MAX)))),
+        dst_ip6: dst_ip6_val.map(|ip| (ip, dst_ip6_mask.unwrap_or(Ipv6Addr::from(u128::MAX)))),
+        ip_proto,
+        l4_src_port,
+        l4_dst_port,
+        icmp_type_code,
+        action: resolved_action,
+        unsupported_attrs,
+    }))
 }
 
 fn parse_link_msg(
@@ -1179,6 +1595,9 @@ fn parse_route_msg(
     };
     let prefix = RoutePrefix::from_netlink(rtm.rtm_family == AF_INET6, dst, rtm.rtm_dst_len).ok()?;
     if is_del {
+        if matches!(rtm.rtm_type, RTN_LOCAL | RTN_BROADCAST | RTN_ANYCAST) {
+            return None;
+        }
         return Some(NetlinkEvent::DelRoute { table, prefix });
     }
 
@@ -1824,6 +2243,12 @@ mod tests {
         assert_eq!(
             events,
             vec![
+                NetlinkEvent::TcFlowerDel {
+                    ifindex: 42,
+                    chain: TC_ACL_CHAIN,
+                    pref: 0,
+                    handle: 0,
+                },
                 NetlinkEvent::TcChanged { ifindex: 42 },
                 NetlinkEvent::TcChanged { ifindex: 87 },
             ]
@@ -1901,5 +2326,164 @@ mod tests {
             .delete_tc_vlan_xlate_on("nonexistent-lypy-if0", 3731)
             .unwrap_err();
         assert!(err.contains("if_nametoindex"));
+    }
+
+    #[test]
+    fn parses_tc_flower_chain100_add_del_and_skips_handle0_and_chain0_pref100() {
+        let mut ifmap = BTreeMap::new();
+        let mut vrfmap = BTreeMap::new();
+
+        // 1. RTM_NEWTFILTER handle == 0 (tcf_proto dump header) -> skipped
+        let mut hdr_body = vec![0u8; std::mem::size_of::<TcMsg>()];
+        hdr_body[4..8].copy_from_slice(&55i32.to_ne_bytes());
+        hdr_body[8..12].copy_from_slice(&0u32.to_ne_bytes());
+        hdr_body[12..16].copy_from_slice(&TC_H_MIN_INGRESS.to_ne_bytes());
+        hdr_body[16..20].copy_from_slice(&((100u32 << 16) | (ETH_P_IP.to_be() as u32)).to_ne_bytes());
+        push_attr(&mut hdr_body, TCA_KIND, b"flower\0");
+        push_attr(&mut hdr_body, TCA_CHAIN, &TC_ACL_CHAIN.to_ne_bytes());
+
+        // 2. RTM_NEWTFILTER chain 100 IPv4 src_ip + tcp dport 179 + gact pass
+        let mut add_body = vec![0u8; std::mem::size_of::<TcMsg>()];
+        add_body[4..8].copy_from_slice(&55i32.to_ne_bytes());
+        add_body[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        add_body[12..16].copy_from_slice(&TC_H_MIN_INGRESS.to_ne_bytes());
+        add_body[16..20].copy_from_slice(&((100u32 << 16) | (ETH_P_IP.to_be() as u32)).to_ne_bytes());
+        push_attr(&mut add_body, TCA_KIND, b"flower\0");
+        push_attr(&mut add_body, TCA_CHAIN, &TC_ACL_CHAIN.to_ne_bytes());
+        let mut opts = Vec::new();
+        push_attr(&mut opts, TCA_FLOWER_KEY_ETH_TYPE, &ETH_P_IP.to_be_bytes());
+        push_attr(&mut opts, TCA_FLOWER_KEY_IP_PROTO, &[6u8]);
+        push_attr(&mut opts, TCA_FLOWER_KEY_IPV4_SRC, &[203, 0, 113, 32]);
+        push_attr(&mut opts, TCA_FLOWER_KEY_IPV4_SRC_MASK, &[255, 255, 255, 255]);
+        push_attr(&mut opts, TCA_FLOWER_KEY_TCP_DST, &179u16.to_be_bytes());
+        push_attr(&mut opts, TCA_FLOWER_KEY_TCP_DST_MASK, &0xffffu16.to_be_bytes());
+        let mut gact_parms = [0u8; 20];
+        gact_parms[8..12].copy_from_slice(&TC_ACT_OK.to_ne_bytes());
+        let mut act_opts = Vec::new();
+        push_attr(&mut act_opts, TCA_GACT_PARMS, &gact_parms);
+        let mut act_entry = Vec::new();
+        push_attr(&mut act_entry, TCA_ACT_KIND, b"gact\0");
+        push_attr(&mut act_entry, TCA_ACT_OPTIONS | NLA_F_NESTED, &act_opts);
+        let mut act_tab = Vec::new();
+        push_attr(&mut act_tab, 1 | NLA_F_NESTED, &act_entry);
+        push_attr(&mut opts, TCA_FLOWER_ACT | NLA_F_NESTED, &act_tab);
+        push_attr(&mut add_body, TCA_OPTIONS | NLA_F_NESTED, &opts);
+
+        // 3. RTM_DELTFILTER chain 100 pref 100 handle 0 (tfilter_notify_chain flush)
+        let mut del_c100 = vec![0u8; std::mem::size_of::<TcMsg>()];
+        del_c100[4..8].copy_from_slice(&55i32.to_ne_bytes());
+        del_c100[8..12].copy_from_slice(&0u32.to_ne_bytes());
+        del_c100[12..16].copy_from_slice(&TC_H_MIN_INGRESS.to_ne_bytes());
+        del_c100[16..20].copy_from_slice(&((100u32 << 16) | (ETH_P_IP.to_be() as u32)).to_ne_bytes());
+        push_attr(&mut del_c100, TCA_CHAIN, &TC_ACL_CHAIN.to_ne_bytes());
+
+        // 4. RTM_DELTFILTER chain 0 pref 100 (goto jump deletion) -> ignored, no TcChanged
+        let mut del_c0_p100 = vec![0u8; std::mem::size_of::<TcMsg>()];
+        del_c0_p100[4..8].copy_from_slice(&55i32.to_ne_bytes());
+        del_c0_p100[16..20].copy_from_slice(&(100u32 << 16).to_ne_bytes());
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&wrap_nlmsg(RTM_NEWTFILTER, &hdr_body));
+        combined.extend_from_slice(&wrap_nlmsg(RTM_NEWTFILTER, &add_body));
+        combined.extend_from_slice(&wrap_nlmsg(RTM_DELTFILTER, &del_c100));
+        combined.extend_from_slice(&wrap_nlmsg(RTM_DELTFILTER, &del_c0_p100));
+
+        let (events, _) = parse_netlink_buffer(&combined, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            NetlinkEvent::TcFlowerAdd(f) => {
+                assert_eq!(f.ifindex, 55);
+                assert_eq!(f.chain, TC_ACL_CHAIN);
+                assert_eq!(f.pref, 100);
+                assert_eq!(f.handle, 1);
+                assert_eq!(f.proto, TcFlowerProto::Ipv4);
+                assert_eq!(f.src_ip4, Some((Ipv4Addr::new(203, 0, 113, 32), Ipv4Addr::new(255, 255, 255, 255))));
+                assert_eq!(f.ip_proto, Some(6));
+                assert_eq!(f.l4_dst_port, Some(L4PortMatch::Exact(179)));
+                assert_eq!(f.action, TcFlowerAction::Pass);
+                assert!(f.unsupported_attrs.is_empty());
+            }
+            other => panic!("expected TcFlowerAdd, got {:?}", other),
+        }
+        assert_eq!(
+            events[1],
+            NetlinkEvent::TcFlowerDel {
+                ifindex: 55,
+                chain: TC_ACL_CHAIN,
+                pref: 100,
+                handle: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn ignores_rtn_local_broadcast_anycast_delroute_in_vrf_tables() {
+        let mut ifmap = BTreeMap::new();
+        let mut vrfmap = BTreeMap::new();
+        vrfmap.insert(1001u32, "internet".to_string());
+
+        let make_del_route = |family: u8, dst_len: u8, rtm_type: u8, dst_bytes: &[u8]| {
+            let mut body = Vec::new();
+            let rtm = RtMsg {
+                rtm_family: family,
+                rtm_dst_len: dst_len,
+                rtm_src_len: 0,
+                rtm_tos: 0,
+                rtm_table: 0,
+                rtm_protocol: 2,
+                rtm_scope: 0,
+                rtm_type,
+                rtm_flags: 0,
+            };
+            let rtm_bytes = unsafe {
+                std::slice::from_raw_parts(&rtm as *const RtMsg as *const u8, std::mem::size_of::<RtMsg>())
+            };
+            body.extend_from_slice(rtm_bytes);
+            append_nla(&mut body, RTA_TABLE, &1001u32.to_ne_bytes());
+            append_nla(&mut body, RTA_DST, dst_bytes);
+            wrap_nlmsg(RTM_DELROUTE, &body)
+        };
+
+        let v4 = [203u8, 0, 113, 33];
+        let v6 = Ipv6Addr::new(0x2001, 0x0668, 0, 3, 0xffff, 1, 0, 0x3b0e).octets();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&make_del_route(AF_INET, 32, RTN_LOCAL, &v4));
+        buf.extend_from_slice(&make_del_route(AF_INET, 32, RTN_BROADCAST, &v4));
+        buf.extend_from_slice(&make_del_route(AF_INET6, 128, RTN_LOCAL, &v6));
+        buf.extend_from_slice(&make_del_route(AF_INET6, 128, RTN_ANYCAST, &v6));
+        // Regular unicast route deletion in the same VRF table MUST still propagate.
+        buf.extend_from_slice(&make_del_route(AF_INET, 30, 1, &[203, 0, 113, 32]));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            NetlinkEvent::DelRoute { table, prefix } => {
+                assert_eq!(table, "internet");
+                assert_eq!(*prefix, RoutePrefix::from_netlink(false, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 32))), 30).unwrap());
+            }
+            other => panic!("expected single unicast DelRoute, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_ip_requires_exact_length() {
+        assert_eq!(
+            parse_ip(AF_INET, &[192, 0, 2, 1]),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        );
+        assert_eq!(parse_ip(AF_INET, &[192, 0, 2]), None);
+        assert_eq!(parse_ip(AF_INET, &[192, 0, 2, 1, 0]), None);
+        let v6_bytes = Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4).octets();
+        assert_eq!(parse_ip(AF_INET, &v6_bytes), None);
+
+        assert_eq!(
+            parse_ip(AF_INET6, &v6_bytes),
+            Some(IpAddr::V6(Ipv6Addr::from(v6_bytes)))
+        );
+        assert_eq!(parse_ip(AF_INET6, &[192, 0, 2, 1]), None);
+        assert_eq!(parse_ip(AF_INET6, &v6_bytes[..15]), None);
+        let mut v6_long = [0u8; 17];
+        v6_long[..16].copy_from_slice(&v6_bytes);
+        assert_eq!(parse_ip(AF_INET6, &v6_long), None);
     }
 }

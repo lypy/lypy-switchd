@@ -14,7 +14,7 @@ use crate::sflow::{PortCounterSnapshot, SflowAgentContext, SflowConfig, VlanNorm
 
 const FALLBACK_BASE_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x01, 0xd9];
 use crate::sdk::{
-    ffi, DataplaneBackend, FieldGroupSpec, KnetFilterSpec, KnetNetifSpec,
+    ffi, DataplaneBackend, FieldEntrySpec, FieldGroupSpec, KnetFilterSpec, KnetNetifSpec,
     L2StationSpec, L3EcmpSpec, L3HostSpec, L3IngressSpec, L3IntfSpec, L3RouteSpec, SdkError,
     VlanTranslateSpec,
 };
@@ -24,12 +24,21 @@ use crate::types::{
     InterfaceEgress, IpClass, KnetVlanMapping, LogicalPort, NexthopId, NexthopSpec, NonEmptyVec,
     PortOrCpu, PortPvid, PortRole, PrivateVrfId, RifId, RifVlan, RouteAction, RoutePrefix,
     RouteTarget, RouteWithdrawal, SeededVrf, SpecificPrefix, StaticTrapId, SubifVidAllocator,
-    TrapVid, UnicastMac, VrfId, VtPortGroupId,
+    TC_ACL_CHAIN, TcFlowerAction, TcFlowerFilter, TrapVid, UnicastMac, VrfId, VtPortGroupId,
 };
 
 /// FRR zebra synthetic IPv4 next-hop placeholder (`ipv4_ll_buf = "169.254.0.1"`)
 /// installed for RFC 5549 BGP unnumbered IPv4 routes over IPv6 link-local peers.
 const FRR_UNNUMBERED_IPV4_NH: IpAddr = IpAddr::V4(Ipv4Addr::new(169, 254, 0, 1));
+
+#[derive(Debug, Clone)]
+pub struct InstalledTcAcl {
+    pub ifname: String,
+    pub filter: TcFlowerFilter,
+    pub eid: i32,
+    pub gid: FieldGroupId,
+    pub priority: i32,
+}
 
 #[derive(Debug, Clone)]
 pub struct SwitchIntfState {
@@ -201,11 +210,14 @@ pub struct SwitchReconciler {
     pub unresolved_route_keys: BTreeSet<(String, RoutePrefix)>,
     pub local_fe80_traps: BTreeSet<(i32, Ipv6Addr)>,
     pub local_v4_traps: BTreeSet<(i32, Ipv4Addr)>,
+    pub local_v6_traps: BTreeSet<(i32, Ipv6Addr)>,
     pub switch_intfs: BTreeMap<String, SwitchIntfState>,
     pub adjacencies: BTreeMap<(String, IpAddr), (DynamicEgressId, UnicastMac, LogicalPort)>,
     pub ecmp_groups: BTreeMap<EcmpPaths, EcmpGroupId>,
     pub station_macs: BTreeSet<UnicastMac>,
     pub l2_cache_macs: BTreeMap<UnicastMac, i32>,
+    pub tc_acl_entries: BTreeMap<(i32, u16, u32), InstalledTcAcl>,
+    pub pending_tc_filters: BTreeMap<(i32, u16, u32), TcFlowerFilter>,
     pub report: ReconcileReport,
 
     vrf_registry: VrfRegistry,
@@ -245,11 +257,14 @@ impl SwitchReconciler {
             unresolved_route_keys: BTreeSet::new(),
             local_fe80_traps: BTreeSet::new(),
             local_v4_traps: BTreeSet::new(),
+            local_v6_traps: BTreeSet::new(),
             switch_intfs: BTreeMap::new(),
             adjacencies: BTreeMap::new(),
             ecmp_groups: BTreeMap::new(),
             station_macs: BTreeSet::new(),
             l2_cache_macs: BTreeMap::new(),
+            tc_acl_entries: BTreeMap::new(),
+            pending_tc_filters: BTreeMap::new(),
             report: ReconcileReport::default(),
             vrf_registry: VrfRegistry::new(),
             created_vlans: BTreeSet::new(),
@@ -421,17 +436,20 @@ impl SwitchReconciler {
             }
         }
 
-        // Configure per-stage IPIPE debug drop counters globally (port = -1)
+        // Configure per-stage IPIPE debug drop counters globally (port = -1).
+        // RDBGC0 (BCM_DBG_CNT_DROP -> snmpIfInDiscards) and RDBGC1..2 (IMBP/RIMDR)
+        // are owned/reserved by OpenBCM; RDISC is already exposed via snmpEtherStatsDropEvents.
+        // That gives 6 free customer slots RDBGC3..8 to isolate RIPD4, RIPD6, VLANDR, RDROP, and RFILDR.
         for (name, stat_id, flags) in [
             ("RDBGC3:RIPD4", ffi::bcm_stat_val_e_snmpBcmCustomReceive3, ffi::BCM_DBG_CNT_RIPD4),
-            ("RDBGC4:RDISC", ffi::bcm_stat_val_e_snmpBcmCustomReceive4, ffi::BCM_DBG_CNT_RDISC),
-            ("RDBGC5:RPORTD", ffi::bcm_stat_val_e_snmpBcmCustomReceive5, ffi::BCM_DBG_CNT_RPORTD),
-            ("RDBGC6:PDISC", ffi::bcm_stat_val_e_snmpBcmCustomReceive6, ffi::BCM_DBG_CNT_PDISC),
+            ("RDBGC4:RIPD6", ffi::bcm_stat_val_e_snmpBcmCustomReceive4, ffi::BCM_DBG_CNT_RIPD6),
+            ("RDBGC5:VLANDR", ffi::bcm_stat_val_e_snmpBcmCustomReceive5, ffi::BCM_DBG_CNT_VLANDR),
+            ("RDBGC6:RDROP", ffi::bcm_stat_val_e_snmpBcmCustomReceive6, ffi::BCM_DBG_CNT_RDROP),
             ("RDBGC7:RFILDR", ffi::bcm_stat_val_e_snmpBcmCustomReceive7, ffi::BCM_DBG_CNT_RFILDR),
             (
-                "RDBGC8:VLANDR|RDROP|RIPD6",
+                "RDBGC8:RPORTD|PDISC",
                 ffi::bcm_stat_val_e_snmpBcmCustomReceive8,
-                ffi::BCM_DBG_CNT_VLANDR | ffi::BCM_DBG_CNT_RDROP | ffi::BCM_DBG_CNT_RIPD6,
+                ffi::BCM_DBG_CNT_RPORTD | ffi::BCM_DBG_CNT_PDISC,
             ),
         ] {
             let applied = backend.stat_custom_set(self.unit, -1, stat_id, flags)?;
@@ -560,6 +578,7 @@ impl SwitchReconciler {
                 FieldGroupId::Ipv6Sec => "ifp-ipv6-sec",
                 FieldGroupId::ControlPlane => "ifp-ctrl-plane",
                 FieldGroupId::L2Ebtables => "ifp-l2-ebtables",
+                FieldGroupId::EgressCpuCopp => "efp-cpu-copp",
             };
             backend.field_group_create(&FieldGroupSpec {
                 unit: self.unit,
@@ -569,7 +588,7 @@ impl SwitchReconciler {
             })?;
             self.report.field_groups_count += 1;
         }
-        let entries = cfg.to_field_entries(&self.port_map);
+        let entries = crate::copp::builtin_copp_field_entries(self.unit);
         for entry in &entries {
             backend.field_entry_create_and_install(entry)?;
             *self
@@ -627,7 +646,9 @@ impl SwitchReconciler {
                 NetlinkEvent::NewNeigh(_) | NetlinkEvent::DelNeigh { .. } => neighs.push(ev),
                 NetlinkEvent::NewNexthop(_) | NetlinkEvent::DelNexthop { .. } => nexthops.push(ev),
                 NetlinkEvent::NewRoute(_) | NetlinkEvent::DelRoute { .. } => routes.push(ev),
-                NetlinkEvent::TcChanged { .. } => tc_events.push(ev),
+                NetlinkEvent::TcChanged { .. }
+                | NetlinkEvent::TcFlowerAdd(_)
+                | NetlinkEvent::TcFlowerDel { .. } => tc_events.push(ev),
             }
         }
 
@@ -776,6 +797,17 @@ impl SwitchReconciler {
                         backend.knet_vlan_xlate_set(&ifname, mapping)?;
                     }
                 }
+            }
+            NetlinkEvent::TcFlowerAdd(filter) => {
+                self.handle_tc_flower_add(backend, filter)?;
+            }
+            NetlinkEvent::TcFlowerDel {
+                ifindex,
+                chain,
+                pref,
+                handle,
+            } => {
+                self.handle_tc_flower_del(backend, ifindex, chain, pref, handle)?;
             }
         }
         Ok(())
@@ -1080,8 +1112,11 @@ impl SwitchReconciler {
         &mut self,
         backend: &mut B,
         ifname: &str,
-        _ifindex: i32,
+        ifindex: i32,
     ) -> Result<(), SdkError> {
+        if ifindex > 0 {
+            self.handle_tc_flower_del(backend, ifindex, TC_ACL_CHAIN, 0, 0)?;
+        }
         let old_link = self.links.get(ifname).cloned();
         let old_si = self.switch_intfs.get(ifname).cloned();
 
@@ -1266,16 +1301,26 @@ impl SwitchReconciler {
                             backend.l3_host_delete(self.unit, old_vrf, a.addr)?;
                             self.report.host_entries_count =
                                 self.report.host_entries_count.saturating_sub(1);
-                            if let IpAddr::V4(v4) = a.addr
-                                && self.local_v4_traps.remove(&(old_vrf.as_raw(), v4))
-                            {
-                                backend.l3_route_delete(
-                                    self.unit,
-                                    DeletableRoute {
-                                        vrf: old_vrf.id(),
-                                        prefix: SpecificPrefix::host_v4(v4),
-                                    },
-                                )?;
+                            match a.addr {
+                                IpAddr::V4(v4) if self.local_v4_traps.remove(&(old_vrf.as_raw(), v4)) => {
+                                    backend.l3_route_delete(
+                                        self.unit,
+                                        DeletableRoute {
+                                            vrf: old_vrf.id(),
+                                            prefix: SpecificPrefix::host_v4(v4),
+                                        },
+                                    )?;
+                                }
+                                IpAddr::V6(v6) if self.local_v6_traps.remove(&(old_vrf.as_raw(), v6)) => {
+                                    backend.l3_route_delete(
+                                        self.unit,
+                                        DeletableRoute {
+                                            vrf: old_vrf.id(),
+                                            prefix: SpecificPrefix::host_v6(v6),
+                                        },
+                                    )?;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1613,6 +1658,7 @@ impl SwitchReconciler {
             }
             self.reconcile_routes_for_dev(backend, &ifname)?;
         }
+        self.reconcile_pending_tc_filters(backend)?;
         Ok(())
     }
 
@@ -1682,16 +1728,26 @@ impl SwitchReconciler {
                     backend.l3_host_delete(self.unit, vrf, a.addr)?;
                     self.report.host_entries_count =
                         self.report.host_entries_count.saturating_sub(1);
-                    if let IpAddr::V4(v4) = a.addr
-                        && self.local_v4_traps.remove(&(vrf.as_raw(), v4))
-                    {
-                        backend.l3_route_delete(
-                            self.unit,
-                            DeletableRoute {
-                                vrf: vrf.id(),
-                                prefix: SpecificPrefix::host_v4(v4),
-                            },
-                        )?;
+                    match a.addr {
+                        IpAddr::V4(v4) if self.local_v4_traps.remove(&(vrf.as_raw(), v4)) => {
+                            backend.l3_route_delete(
+                                self.unit,
+                                DeletableRoute {
+                                    vrf: vrf.id(),
+                                    prefix: SpecificPrefix::host_v4(v4),
+                                },
+                            )?;
+                        }
+                        IpAddr::V6(v6) if self.local_v6_traps.remove(&(vrf.as_raw(), v6)) => {
+                            backend.l3_route_delete(
+                                self.unit,
+                                DeletableRoute {
+                                    vrf: vrf.id(),
+                                    prefix: SpecificPrefix::host_v6(v6),
+                                },
+                            )?;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1744,17 +1800,28 @@ impl SwitchReconciler {
                     addr: a.addr,
                     target: HostTarget::LocalCpuTrap,
                 })?;
-                if let IpAddr::V4(v4) = a.addr
-                    && self.local_v4_traps.insert((vrf.as_raw(), v4))
-                {
-                    // Tomahawk 1 ALPM Combined Mode requires a /32 LocalCpu route in L3_DEFIP
-                    // alongside L3_ENTRY so unicast ARP replies (TPA lookup) punt to CPU.
-                    backend.l3_route_add(&L3RouteSpec {
-                        unit: self.unit,
-                        vrf,
-                        prefix: RoutePrefix::Specific(SpecificPrefix::host_v4(v4)),
-                        target: RouteTarget::Trap(StaticTrapId::LocalCpu),
-                    })?;
+                match a.addr {
+                    IpAddr::V4(v4) if self.local_v4_traps.insert((vrf.as_raw(), v4)) => {
+                        // Tomahawk 1 ALPM Combined Mode requires a /32 LocalCpu route in L3_DEFIP
+                        // alongside L3_ENTRY so unicast ARP replies (TPA lookup) punt to CPU.
+                        backend.l3_route_add(&L3RouteSpec {
+                            unit: self.unit,
+                            vrf,
+                            prefix: RoutePrefix::Specific(SpecificPrefix::host_v4(v4)),
+                            target: RouteTarget::Trap(StaticTrapId::LocalCpu),
+                        })?;
+                    }
+                    IpAddr::V6(v6) if self.local_v6_traps.insert((vrf.as_raw(), v6)) => {
+                        // Install global IPv6 local /128 CPU trap in L3_DEFIP with CLASS=2
+                        // alongside L3_ENTRY so both tables expose DstClassL3=2.
+                        backend.l3_route_add(&L3RouteSpec {
+                            unit: self.unit,
+                            vrf,
+                            prefix: RoutePrefix::Specific(SpecificPrefix::host_v6(v6)),
+                            target: RouteTarget::Trap(StaticTrapId::LocalCpu),
+                        })?;
+                    }
+                    _ => {}
                 }
                 self.report.host_entries_count += 1;
                 Ok(())
@@ -2182,6 +2249,16 @@ impl SwitchReconciler {
         self.routes.remove(&route_key);
         self.unresolved_route_keys.remove(&route_key);
 
+        // Protect seeded fe80::/64 and ff00::/8 hardware traps (and loopback/unnumbered-NH)
+        // from deletion when a single interface in a VRF withdraws its link-local route.
+        if let RoutePrefix::Specific(sp) = prefix {
+            match classify_ip(sp.addr()) {
+                IpClass::Loopback | IpClass::Multicast | IpClass::V6LinkLocal => return Ok(()),
+                IpClass::V4LinkLocal if sp.addr() == FRR_UNNUMBERED_IPV4_NH => return Ok(()),
+                IpClass::V4LinkLocal | IpClass::GlobalUnicast => {}
+            }
+        }
+
         let vrf_key = if table == "main" || table.is_empty() {
             "default"
         } else {
@@ -2190,6 +2267,22 @@ impl SwitchReconciler {
         let Some(vrf) = self.vrf_registry.get(vrf_key) else {
             return Ok(());
         };
+
+        // Never delete a /32 or /128 CLASS=2 local trap that is still owned by an assigned
+        // interface address in this VRF (for example RTN_LOCAL withdrawal during keep_addr_on_down flap).
+        if let RoutePrefix::Specific(sp) = prefix {
+            let owned_local_trap = match sp.addr() {
+                IpAddr::V4(v4) => {
+                    sp.prefix_len() == 32 && self.local_v4_traps.contains(&(vrf.as_raw(), v4))
+                }
+                IpAddr::V6(v6) => {
+                    sp.prefix_len() == 128 && self.local_v6_traps.contains(&(vrf.as_raw(), v6))
+                }
+            };
+            if owned_local_trap {
+                return Ok(());
+            }
+        }
 
         // Mathematically airtight ALPM withdrawal: `/0` prefixes in ANY VRF (including VRF 0)
         // can ONLY be replaced with the VRF fallback trap; `l3_route_delete` accepts only
@@ -2293,19 +2386,19 @@ impl SwitchReconciler {
             let rx_drop_ripd4 = backend
                 .stat_get(self.unit, port, ffi::bcm_stat_val_e_snmpBcmCustomReceive3)
                 .unwrap_or(0);
-            let rx_drop_rdisc = backend
+            let rx_drop_ripd6 = backend
                 .stat_get(self.unit, port, ffi::bcm_stat_val_e_snmpBcmCustomReceive4)
                 .unwrap_or(0);
-            let rx_drop_rportd = backend
+            let rx_drop_vlandr = backend
                 .stat_get(self.unit, port, ffi::bcm_stat_val_e_snmpBcmCustomReceive5)
                 .unwrap_or(0);
-            let rx_drop_pdisc = backend
+            let rx_drop_rdrop = backend
                 .stat_get(self.unit, port, ffi::bcm_stat_val_e_snmpBcmCustomReceive6)
                 .unwrap_or(0);
             let rx_drop_rfildr = backend
                 .stat_get(self.unit, port, ffi::bcm_stat_val_e_snmpBcmCustomReceive7)
                 .unwrap_or(0);
-            let rx_drop_vlan_rdrop_v6 = backend
+            let rx_drop_rportd_pdisc = backend
                 .stat_get(self.unit, port, ffi::bcm_stat_val_e_snmpBcmCustomReceive8)
                 .unwrap_or(0);
             let oper_up = backend.port_link_up(self.unit, port).unwrap_or(false);
@@ -2314,7 +2407,7 @@ impl SwitchReconciler {
             let tx_packets = tx_ucast.saturating_add(tx_nucast);
             let comma = if idx + 1 < total { "," } else { "" };
             json.push_str(&format!(
-                "  \"{}\": {{\"rx_bytes\":{},\"tx_bytes\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_multicast\":{},\"tx_multicast\":{},\"rx_dropped\":{},\"tx_dropped\":{},\"rx_errors\":{},\"tx_errors\":{},\"rx_dot1d_discards\":{},\"rx_ip_discards\":{},\"rx_ip_hdr_errors\":{},\"rx_drop_events\":{},\"rx_drop_ripd4\":{},\"rx_drop_rdisc\":{},\"rx_drop_rportd\":{},\"rx_drop_pdisc\":{},\"rx_drop_rfildr\":{},\"rx_drop_vlan_rdrop_v6\":{},\"oper_up\":{},\"speed_mbps\":{}}}{}\n",
+                "  \"{}\": {{\"rx_bytes\":{},\"tx_bytes\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_multicast\":{},\"tx_multicast\":{},\"rx_dropped\":{},\"tx_dropped\":{},\"rx_errors\":{},\"tx_errors\":{},\"rx_dot1d_discards\":{},\"rx_ip_discards\":{},\"rx_ip_hdr_errors\":{},\"rx_drop_events\":{},\"rx_drop_ripd4\":{},\"rx_drop_ripd6\":{},\"rx_drop_vlandr\":{},\"rx_drop_rdrop\":{},\"rx_drop_rfildr\":{},\"rx_drop_rportd_pdisc\":{},\"oper_up\":{},\"speed_mbps\":{}}}{}\n",
                 ifname,
                 rx_bytes,
                 tx_bytes,
@@ -2331,11 +2424,11 @@ impl SwitchReconciler {
                 rx_ip_hdr_errors,
                 rx_drop_events,
                 rx_drop_ripd4,
-                rx_drop_rdisc,
-                rx_drop_rportd,
-                rx_drop_pdisc,
+                rx_drop_ripd6,
+                rx_drop_vlandr,
+                rx_drop_rdrop,
                 rx_drop_rfildr,
-                rx_drop_vlan_rdrop_v6,
+                rx_drop_rportd_pdisc,
                 oper_up,
                 speed_mbps,
                 comma
@@ -2453,6 +2546,187 @@ impl SwitchReconciler {
             .get(agent_ifname)
             .and_then(|l| u32::try_from(l.ifindex).ok())
             .and_then(NonZeroU32::new)
+    }
+
+    fn resolve_tc_target(&self, ifindex: i32) -> Option<(String, Option<LogicalPort>, Option<u16>)> {
+        let ifname = self
+            .links
+            .iter()
+            .find_map(|(name, l)| (l.ifindex == ifindex).then(|| name.clone()))?;
+        if let Some(&lp) = self.port_map.get(&ifname) {
+            return Some((ifname, Some(lp), None));
+        }
+        if let Some(si) = self.switch_intfs.get(&ifname) {
+            return Some((ifname, None, Some(si.vlan.as_u16())));
+        }
+        None
+    }
+
+    fn handle_tc_flower_add<B: DataplaneBackend>(
+        &mut self,
+        backend: &mut B,
+        filter: TcFlowerFilter,
+    ) -> Result<(), SdkError> {
+        if filter.chain != TC_ACL_CHAIN {
+            return Ok(());
+        }
+        let key = (filter.ifindex, filter.pref, filter.handle);
+        let Some((ifname, in_port, mut fwd_vlan)) = self.resolve_tc_target(filter.ifindex) else {
+            self.pending_tc_filters.insert(key, filter);
+            return Ok(());
+        };
+        self.pending_tc_filters.remove(&key);
+        let mut effective_filter = filter.clone();
+        if let (Some(lp), Some(ext_vid)) = (in_port, filter.vlan_id)
+            && let Some(PortRole::RoutedTrunk { subifs, .. }) = self.port_roles.get(&lp)
+        {
+            let int_vid = ExternalVid::try_new(ext_vid)
+                .ok()
+                .and_then(|k| subifs.get(&k))
+                .map(|&(iv, _, _)| iv.as_u16());
+            if let Some(iv) = int_vid {
+                fwd_vlan = Some(iv);
+                effective_filter.vlan_id = None;
+            } else {
+                eprintln!(
+                    "WARN: skipping tc chain {} 802.1q vlan_id={} filter on RoutedTrunk {} pref={} handle={}: no subinterface {}.{} exists (attach untagged filter on {}.{} instead)",
+                    filter.chain, ext_vid, ifname, filter.pref, filter.handle, ifname, ext_vid, ifname, ext_vid
+                );
+                if let Some(old) = self.tc_acl_entries.remove(&key) {
+                    backend.field_entry_destroy(self.unit, old.eid)?;
+                }
+                return Ok(());
+            }
+        }
+        let rule = match crate::copp::tc_flower_to_field_rule(&effective_filter, in_port, fwd_vlan) {
+            Ok(r) => r,
+            Err(reason) => {
+                eprintln!(
+                    "WARN: skipping tc chain {} filter on {} pref={} handle={}: {}",
+                    filter.chain, ifname, filter.pref, filter.handle, reason
+                );
+                if let Some(old) = self.tc_acl_entries.remove(&key) {
+                    backend.field_entry_destroy(self.unit, old.eid)?;
+                }
+                return Ok(());
+            }
+        };
+        if let Some(old) = self.tc_acl_entries.remove(&key) {
+            backend.field_entry_destroy(self.unit, old.eid)?;
+        }
+        let gid = rule.group_id();
+        let priority = filter.hw_priority();
+        let eid = backend.field_entry_create_and_install(&FieldEntrySpec {
+            unit: self.unit,
+            entry_id: 0,
+            priority,
+            rule,
+            description: format!(
+                "tc:{}:c{}:p{}:h{}",
+                ifname, filter.chain, filter.pref, filter.handle
+            ),
+        })?;
+        self.tc_acl_entries.insert(
+            key,
+            InstalledTcAcl {
+                ifname,
+                filter,
+                eid,
+                gid,
+                priority,
+            },
+        );
+        Ok(())
+    }
+
+    fn handle_tc_flower_del<B: DataplaneBackend>(
+        &mut self,
+        backend: &mut B,
+        ifindex: i32,
+        chain: u32,
+        pref: u16,
+        handle: u32,
+    ) -> Result<(), SdkError> {
+        if chain != TC_ACL_CHAIN {
+            return Ok(());
+        }
+        let matches_del = |k: &(i32, u16, u32)| -> bool {
+            k.0 == ifindex
+                && (pref == 0 || k.1 == pref)
+                && (handle == 0 || k.2 == handle)
+        };
+        self.pending_tc_filters.retain(|k, _| !matches_del(k));
+        let to_remove: Vec<(i32, u16, u32)> = self
+            .tc_acl_entries
+            .keys()
+            .copied()
+            .filter(|k| matches_del(k))
+            .collect();
+        for k in to_remove {
+            if let Some(entry) = self.tc_acl_entries.remove(&k) {
+                backend.field_entry_destroy(self.unit, entry.eid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_pending_tc_filters<B: DataplaneBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<(), SdkError> {
+        if self.pending_tc_filters.is_empty() {
+            return Ok(());
+        }
+        let ready_keys: Vec<(i32, u16, u32)> = self
+            .pending_tc_filters
+            .keys()
+            .copied()
+            .filter(|(ifindex, _, _)| self.resolve_tc_target(*ifindex).is_some())
+            .collect();
+        for key in ready_keys {
+            if let Some(filter) = self.pending_tc_filters.remove(&key) {
+                self.handle_tc_flower_add(backend, filter)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn format_tc_acl_show<B: DataplaneBackend>(&self, backend: &mut B) -> String {
+        if self.tc_acl_entries.is_empty() && self.pending_tc_filters.is_empty() {
+            return "No tc chain 100 hardware ACLs installed.\n".to_string();
+        }
+        let mut out = String::from(
+            "DEV            CHAIN PREF HANDLE GID EID   ACTION PACKETS    BYTES      MATCH\n",
+        );
+        for entry in self.tc_acl_entries.values() {
+            let (pkts, bytes) = backend
+                .field_entry_stat_get(self.unit, entry.eid)
+                .unwrap_or((0, 0));
+            let act = match entry.filter.action {
+                TcFlowerAction::Pass => "pass",
+                TcFlowerAction::Drop => "drop",
+            };
+            out.push_str(&format!(
+                "{:<14} {:<5} {:<4} {:<6} {:<3} {:<5} {:<6} {:<10} {:<10} {}\n",
+                entry.ifname,
+                entry.filter.chain,
+                entry.filter.pref,
+                entry.filter.handle,
+                entry.gid.as_raw(),
+                entry.eid,
+                act,
+                pkts,
+                bytes,
+                entry.filter.summary()
+            ));
+        }
+        if !self.pending_tc_filters.is_empty() {
+            out.push_str(&format!(
+                "# pending (unresolved interface): {}\n",
+                self.pending_tc_filters.len()
+            ));
+        }
+        out
     }
 
     pub fn sflow_agent_context(&self, agent_ifname: &str) -> Option<SflowAgentContext> {
@@ -2594,7 +2868,6 @@ mod tests {
                 raw: "modreg hash_control l3_hash_select=4".to_string(),
                 kind: DatapathCmdKind::Modreg,
             }],
-            acl_rules: vec![],
             generated_bcm_text: None,
         }
     }
@@ -3587,11 +3860,11 @@ mod tests {
             "\"rx_ip_hdr_errors\":",
             "\"rx_drop_events\":",
             "\"rx_drop_ripd4\":",
-            "\"rx_drop_rdisc\":",
-            "\"rx_drop_rportd\":",
-            "\"rx_drop_pdisc\":",
+            "\"rx_drop_ripd6\":",
+            "\"rx_drop_vlandr\":",
+            "\"rx_drop_rdrop\":",
             "\"rx_drop_rfildr\":",
-            "\"rx_drop_vlan_rdrop_v6\":",
+            "\"rx_drop_rportd_pdisc\":",
             "\"oper_up\":true",
             "\"oper_up\":false",
             "\"speed_mbps\":100000",
@@ -4258,15 +4531,15 @@ mod tests {
         );
         assert_eq!(
             dry.stat_custom_configs.get(&(-1, ffi::bcm_stat_val_e_snmpBcmCustomReceive4)),
-            Some(&ffi::BCM_DBG_CNT_RDISC)
+            Some(&ffi::BCM_DBG_CNT_RIPD6)
         );
         assert_eq!(
             dry.stat_custom_configs.get(&(-1, ffi::bcm_stat_val_e_snmpBcmCustomReceive5)),
-            Some(&ffi::BCM_DBG_CNT_RPORTD)
+            Some(&ffi::BCM_DBG_CNT_VLANDR)
         );
         assert_eq!(
             dry.stat_custom_configs.get(&(-1, ffi::bcm_stat_val_e_snmpBcmCustomReceive6)),
-            Some(&ffi::BCM_DBG_CNT_PDISC)
+            Some(&ffi::BCM_DBG_CNT_RDROP)
         );
         assert_eq!(
             dry.stat_custom_configs.get(&(-1, ffi::bcm_stat_val_e_snmpBcmCustomReceive7)),
@@ -4274,7 +4547,7 @@ mod tests {
         );
         assert_eq!(
             dry.stat_custom_configs.get(&(-1, ffi::bcm_stat_val_e_snmpBcmCustomReceive8)),
-            Some(&(ffi::BCM_DBG_CNT_VLANDR | ffi::BCM_DBG_CNT_RDROP | ffi::BCM_DBG_CNT_RIPD6))
+            Some(&(ffi::BCM_DBG_CNT_RPORTD | ffi::BCM_DBG_CNT_PDISC))
         );
 
         let p123 = lp(123);
@@ -4306,11 +4579,11 @@ mod tests {
             "\"rx_ip_hdr_errors\":33",
             "\"rx_drop_events\":44",
             "\"rx_drop_ripd4\":55",
-            "\"rx_drop_rdisc\":66",
-            "\"rx_drop_rportd\":77",
-            "\"rx_drop_pdisc\":88",
+            "\"rx_drop_ripd6\":66",
+            "\"rx_drop_vlandr\":77",
+            "\"rx_drop_rdrop\":88",
             "\"rx_drop_rfildr\":99",
-            "\"rx_drop_vlan_rdrop_v6\":111",
+            "\"rx_drop_rportd_pdisc\":111",
         ] {
             assert!(json_txt.contains(expected), "missing {} in {}", expected, json_txt);
         }
@@ -4613,5 +4886,391 @@ mod tests {
         ));
         assert!(dry.flood_blocks.contains(&(p_lan0, p_lan1, block_flags)));
         assert!(dry.flood_blocks.contains(&(p_lan1, p_lan0, block_flags)));
+    }
+
+    #[test]
+    fn vrf2_fe80_and_ff00_survive_del_route_for_interface_flap() {
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &sample_cfg(), "/etc/lypy-switchd/config.bcm").unwrap();
+
+        let events = vec![
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 40,
+                ifname: "internet".to_string(),
+                mac: None,
+                mtu: 1500,
+                flags: 1,
+                link_ifname: None,
+                master_ifname: None,
+                kind: LinkKind::Vrf,
+                vlan_id: None,
+                vrf_table: Some(1001),
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 41,
+                ifname: "swp31s0".to_string(),
+                mac: Some(UnicastMac::try_new([0x02, 0x00, 0x00, 0x00, 0x02, 0x57]).unwrap()),
+                mtu: 1500,
+                flags: 1,
+                link_ifname: None,
+                master_ifname: Some("internet".to_string()),
+                kind: LinkKind::Physical,
+                vlan_id: None,
+                vrf_table: None,
+            }),
+        ];
+        rec.apply_snapshot_events(&mut dry, events).unwrap();
+        let vrf = rec.vrf_registry.get("internet").unwrap();
+        let fe80 = RoutePrefix::try_new("fe80::".parse().unwrap(), 64).unwrap();
+        let ff00 = RoutePrefix::try_new("ff00::".parse().unwrap(), 8).unwrap();
+
+        assert!(dry.l3_routes.iter().any(|r| r.vrf == vrf && r.prefix == fe80));
+        assert!(dry.l3_routes.iter().any(|r| r.vrf == vrf && r.prefix == ff00));
+
+        // Simulate kernel withdrawing fe80::/64 and ff00::/8 on interface down
+        rec.apply_event(&mut dry, NetlinkEvent::DelRoute { table: "internet".to_string(), prefix: fe80 }).unwrap();
+        rec.apply_event(&mut dry, NetlinkEvent::DelRoute { table: "internet".to_string(), prefix: ff00 }).unwrap();
+
+        assert!(dry.l3_routes.iter().any(|r| r.vrf == vrf && r.prefix == fe80));
+        assert!(dry.l3_routes.iter().any(|r| r.vrf == vrf && r.prefix == ff00));
+        assert!(dry.l3_route_deletes.is_empty());
+    }
+
+    #[test]
+    fn local_v4_and_v6_cpu_routes_install_in_defip_with_class_2() {
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &sample_cfg(), "/etc/lypy-switchd/config.bcm").unwrap();
+
+        let v4_local: Ipv4Addr = "203.0.113.33".parse().unwrap();
+        let v6_local: Ipv6Addr = "2001:db8:1::2".parse().unwrap();
+        let v6_lo: Ipv6Addr = "2001:db8::10".parse().unwrap();
+        let events = vec![
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 40,
+                ifname: "internet".to_string(),
+                mac: None,
+                mtu: 1500,
+                flags: 1,
+                link_ifname: None,
+                master_ifname: None,
+                kind: LinkKind::Vrf,
+                vlan_id: None,
+                vrf_table: Some(1001),
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 41,
+                ifname: "swp31s0".to_string(),
+                mac: Some(UnicastMac::try_new([0x02, 0x00, 0x00, 0x00, 0x02, 0x57]).unwrap()),
+                mtu: 1500,
+                flags: 1,
+                link_ifname: None,
+                master_ifname: Some("internet".to_string()),
+                kind: LinkKind::Physical,
+                vlan_id: None,
+                vrf_table: None,
+            }),
+            NetlinkEvent::NewAddr(AddrInfo {
+                ifindex: 41,
+                ifname: "swp31s0".to_string(),
+                addr: IpAddr::V4(v4_local),
+                prefix_len: 31,
+                scope: "global".to_string(),
+            }),
+            NetlinkEvent::NewAddr(AddrInfo {
+                ifindex: 41,
+                ifname: "swp31s0".to_string(),
+                addr: IpAddr::V6(v6_local),
+                prefix_len: 126,
+                scope: "global".to_string(),
+            }),
+            NetlinkEvent::NewAddr(AddrInfo {
+                ifindex: 40,
+                ifname: "internet".to_string(),
+                addr: IpAddr::V6(v6_lo),
+                prefix_len: 128,
+                scope: "global".to_string(),
+            }),
+        ];
+        rec.apply_snapshot_events(&mut dry, events).unwrap();
+        let vrf = rec.vrf_registry.get("internet").unwrap();
+        let p_v4 = RoutePrefix::Specific(SpecificPrefix::host_v4(v4_local));
+        let p_v6 = RoutePrefix::Specific(SpecificPrefix::host_v6(v6_local));
+        let p_lo = RoutePrefix::Specific(SpecificPrefix::host_v6(v6_lo));
+
+        assert_eq!(dry.l3_route_classes.get(&(vrf.as_raw(), p_v4)), Some(&2));
+        assert_eq!(dry.l3_route_classes.get(&(vrf.as_raw(), p_v6)), Some(&2));
+        assert_eq!(dry.l3_route_classes.get(&(vrf.as_raw(), p_lo)), Some(&2));
+        assert_eq!(dry.l3_host_classes.get(&(vrf.as_raw(), IpAddr::V4(v4_local))), Some(&2));
+        assert_eq!(dry.l3_host_classes.get(&(vrf.as_raw(), IpAddr::V6(v6_local))), Some(&2));
+        assert_eq!(dry.l3_host_classes.get(&(vrf.as_raw(), IpAddr::V6(v6_lo))), Some(&2));
+        assert_eq!(dry.l3_route_classes.get(&(0, RoutePrefix::DefaultV6)), Some(&0));
+        assert!(rec.local_v6_traps.contains(&(vrf.as_raw(), v6_local)));
+        assert!(rec.local_v6_traps.contains(&(vrf.as_raw(), v6_lo)));
+    }
+
+    #[test]
+    fn tc_chain100_offloads_bridge_svi_and_port_replaces_deletes_and_shows_stats() {
+        use crate::types::{FieldRule, L4PortMatch, TcFlowerProto};
+
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &sample_cfg(), "/etc/lypy-switchd/config.bcm").unwrap();
+
+        let transit_a_pass = TcFlowerFilter {
+            ifindex: 60,
+            chain: TC_ACL_CHAIN,
+            pref: 100,
+            handle: 1,
+            proto: TcFlowerProto::Ipv4,
+            vlan_id: None,
+            src_ip4: Some((Ipv4Addr::new(203, 0, 113, 32), Ipv4Addr::from(u32::MAX))),
+            dst_ip4: None,
+            src_ip6: None,
+            dst_ip6: None,
+            ip_proto: Some(6),
+            l4_src_port: None,
+            l4_dst_port: Some(L4PortMatch::Exact(179)),
+            icmp_type_code: None,
+            action: TcFlowerAction::Pass,
+            unsupported_attrs: Vec::new(),
+        };
+        rec.apply_event(&mut dry, NetlinkEvent::TcFlowerAdd(transit_a_pass.clone())).unwrap();
+        assert_eq!(rec.pending_tc_filters.len(), 1);
+        assert!(rec.tc_acl_entries.is_empty());
+
+        let events = vec![
+            NetlinkEvent::VrfTable { name: "internet".to_string(), table: 1001 },
+            NetlinkEvent::VrfTable { name: "n3".to_string(), table: 1002 },
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 40, ifname: "internet".to_string(), flags: 1, mtu: 65575,
+                mac: None, kind: LinkKind::Vrf, master_ifname: None, link_ifname: None, vlan_id: None, vrf_table: Some(1001),
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 41, ifname: "n3".to_string(), flags: 1, mtu: 65575,
+                mac: None, kind: LinkKind::Vrf, master_ifname: None, link_ifname: None, vlan_id: None, vrf_table: Some(1002),
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 50, ifname: "br-wan".to_string(), flags: 1, mtu: 1500,
+                mac: Some(UnicastMac::try_new([0x02, 0x00, 0x00, 0x00, 0x02, 0x53]).unwrap()),
+                kind: LinkKind::Bridge, master_ifname: None, link_ifname: None, vlan_id: None, vrf_table: None,
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 51, ifname: "swp31s0".to_string(), flags: 1, mtu: 1500,
+                mac: Some(UnicastMac::try_new([0x02, 0x00, 0x00, 0x00, 0x02, 0x53]).unwrap()),
+                kind: LinkKind::Physical, master_ifname: Some("br-wan".to_string()), link_ifname: None, vlan_id: None, vrf_table: None,
+            }),
+            NetlinkEvent::BridgeVlan(BridgeVlanInfo {
+                ifname: "swp31s0".to_string(),
+                vlans: vec![BridgeVid::try_new(1121).unwrap()],
+                untagged_vlans: vec![],
+                pvid: None,
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 60, ifname: "br-wan.1121".to_string(), flags: 1, mtu: 1500,
+                mac: Some(UnicastMac::try_new([0x02, 0x00, 0x00, 0x00, 0x02, 0x53]).unwrap()),
+                kind: LinkKind::Vlan, master_ifname: Some("internet".to_string()),
+                link_ifname: Some("br-wan".to_string()), vlan_id: Some(ExternalVid::try_new(1121).unwrap()), vrf_table: None,
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 7, ifname: "swp2s0".to_string(), flags: 1, mtu: 1500,
+                mac: Some(UnicastMac::try_new([0x02, 0x00, 0x00, 0x00, 0x02, 0x20]).unwrap()),
+                kind: LinkKind::Physical, master_ifname: Some("n3".to_string()), link_ifname: None, vlan_id: None, vrf_table: None,
+            }),
+        ];
+        rec.apply_snapshot_events(&mut dry, events).unwrap();
+
+        assert!(rec.pending_tc_filters.is_empty());
+        assert_eq!(rec.tc_acl_entries.len(), 1);
+        let old_eid = rec.tc_acl_entries.get(&(60, 100, 1)).unwrap().eid;
+        let hw_entry = dry.field_entries.iter().find(|e| e.entry_id == old_eid).unwrap();
+        assert!(matches!(
+            hw_entry.rule,
+            FieldRule::Ipv4Sec {
+                in_port: None,
+                forwarding_vlan: Some(1121),
+                ip_proto: Some(6),
+                l4_dst_port: Some(L4PortMatch::Exact(179)),
+                action: crate::types::FieldActionKind::Accept,
+                ..
+            }
+        ));
+
+        rec.apply_event(&mut dry, NetlinkEvent::TcFlowerAdd(transit_a_pass)).unwrap();
+        let new_eid = rec.tc_acl_entries.get(&(60, 100, 1)).unwrap().eid;
+        assert_ne!(old_eid, new_eid);
+        assert!(dry.ops_log.iter().any(|s| s == &format!("field_entry_destroy(eid={})", old_eid)));
+
+        let uplink_drop = TcFlowerFilter {
+            ifindex: 7,
+            chain: TC_ACL_CHAIN,
+            pref: 110,
+            handle: 1,
+            proto: TcFlowerProto::Ipv4,
+            vlan_id: None,
+            src_ip4: None,
+            dst_ip4: None,
+            src_ip6: None,
+            dst_ip6: None,
+            ip_proto: Some(6),
+            l4_src_port: None,
+            l4_dst_port: Some(L4PortMatch::Exact(179)),
+            icmp_type_code: None,
+            action: TcFlowerAction::Drop,
+            unsupported_attrs: Vec::new(),
+        };
+        rec.apply_event(&mut dry, NetlinkEvent::TcFlowerAdd(uplink_drop)).unwrap();
+        let wn_eid = rec.tc_acl_entries.get(&(7, 110, 1)).unwrap().eid;
+        let wn_hw = dry.field_entries.iter().find(|e| e.entry_id == wn_eid).unwrap();
+        assert!(matches!(
+            wn_hw.rule,
+            FieldRule::Ipv4Sec {
+                in_port: Some(lp),
+                forwarding_vlan: None,
+                action: crate::types::FieldActionKind::Drop,
+                ..
+            } if lp.as_raw() == 72
+        ));
+
+        dry.mock_field_entry_stats.insert(wn_eid, (42, 3360));
+        let show = rec.format_tc_acl_show(&mut dry);
+        assert!(show.contains("br-wan.1121"));
+        assert!(show.contains("swp2s0"));
+        assert!(show.contains("42"));
+        assert!(show.contains("3360"));
+
+        let bad = TcFlowerFilter {
+            ifindex: 7,
+            chain: TC_ACL_CHAIN,
+            pref: 120,
+            handle: 1,
+            proto: TcFlowerProto::Ipv4,
+            vlan_id: None,
+            src_ip4: None,
+            dst_ip4: None,
+            src_ip6: None,
+            dst_ip6: None,
+            ip_proto: Some(6),
+            l4_src_port: None,
+            l4_dst_port: None,
+            icmp_type_code: None,
+            action: TcFlowerAction::Drop,
+            unsupported_attrs: vec!["flower_attr=99".to_string()],
+        };
+        rec.apply_event(&mut dry, NetlinkEvent::TcFlowerAdd(bad)).unwrap();
+        assert!(!rec.tc_acl_entries.contains_key(&(7, 120, 1)));
+
+        rec.apply_event(&mut dry, NetlinkEvent::TcFlowerDel {
+            ifindex: 7, chain: TC_ACL_CHAIN, pref: 110, handle: 0,
+        }).unwrap();
+        assert!(!rec.tc_acl_entries.contains_key(&(7, 110, 1)));
+        assert!(rec.tc_acl_entries.contains_key(&(60, 100, 1)));
+
+        rec.apply_event(&mut dry, NetlinkEvent::DelLink {
+            ifindex: 60, ifname: "br-wan.1121".to_string(),
+        }).unwrap();
+        assert!(rec.tc_acl_entries.is_empty());
+    }
+
+    #[test]
+    fn handle_del_route_preserves_owned_vrf_local_v4_and_v6_traps() {
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &sample_cfg(), "/etc/lypy-switchd/config.bcm").unwrap();
+        let v4 = Ipv4Addr::new(203, 0, 113, 33);
+        let v6 = Ipv6Addr::new(0x2001, 0x0668, 0, 3, 0xffff, 1, 0, 0x3b0e);
+        let events = vec![
+            NetlinkEvent::VrfTable { name: "internet".to_string(), table: 1001 },
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 40, ifname: "internet".to_string(), flags: 1, mtu: 65575,
+                mac: None, kind: LinkKind::Vrf, master_ifname: None, link_ifname: None, vlan_id: None, vrf_table: Some(1001),
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 7, ifname: "swp2s0".to_string(), flags: 1, mtu: 1500,
+                mac: Some(UnicastMac::try_new([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]).unwrap()),
+                kind: LinkKind::Physical, master_ifname: Some("internet".to_string()), link_ifname: None, vlan_id: None, vrf_table: None,
+            }),
+            NetlinkEvent::NewAddr(AddrInfo {
+                ifindex: 7, ifname: "swp2s0".to_string(), addr: IpAddr::V4(v4), prefix_len: 30, scope: "global".to_string(),
+            }),
+            NetlinkEvent::NewAddr(AddrInfo {
+                ifindex: 7, ifname: "swp2s0".to_string(), addr: IpAddr::V6(v6), prefix_len: 126, scope: "global".to_string(),
+            }),
+        ];
+        rec.apply_snapshot_events(&mut dry, events).unwrap();
+
+        let vrf_id = rec.vrf_registry.get("internet").unwrap().as_raw();
+        assert!(rec.local_v4_traps.contains(&(vrf_id, v4)));
+        assert!(rec.local_v6_traps.contains(&(vrf_id, v6)));
+        let ops_before = dry.ops_log.len();
+
+        rec.apply_event(&mut dry, NetlinkEvent::DelRoute {
+            table: "internet".to_string(),
+            prefix: RoutePrefix::from_netlink(false, Some(IpAddr::V4(v4)), 32).unwrap(),
+        }).unwrap();
+        rec.apply_event(&mut dry, NetlinkEvent::DelRoute {
+            table: "internet".to_string(),
+            prefix: RoutePrefix::from_netlink(true, Some(IpAddr::V6(v6)), 128).unwrap(),
+        }).unwrap();
+
+        let del_ops: Vec<_> = dry.ops_log[ops_before..]
+            .iter()
+            .filter(|op| op.contains("l3_route_delete"))
+            .collect();
+        assert!(del_ops.is_empty(), "owned local traps must not be deleted by DelRoute: {:?}", del_ops);
+    }
+
+    #[test]
+    fn tc_flower_8021q_on_routed_trunk_translates_ext_vid_to_internal_vid_or_rejects() {
+        use crate::types::{FieldRule, L4PortMatch, TcFlowerProto};
+
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &sample_cfg(), "/etc/lypy-switchd/config.bcm").unwrap();
+        let events = vec![
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 7, ifname: "swp2s0".to_string(), flags: 1, mtu: 1500,
+                mac: Some(UnicastMac::try_new([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]).unwrap()),
+                kind: LinkKind::Physical, master_ifname: None, link_ifname: None, vlan_id: None, vrf_table: None,
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 70, ifname: "swp2s0.20".to_string(), flags: 1, mtu: 1500,
+                mac: Some(UnicastMac::try_new([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]).unwrap()),
+                kind: LinkKind::Vlan, master_ifname: None, link_ifname: Some("swp2s0".to_string()),
+                vlan_id: Some(ExternalVid::try_new(20).unwrap()), vrf_table: None,
+            }),
+        ];
+        rec.apply_snapshot_events(&mut dry, events).unwrap();
+
+        let expected_int_vid = rec.switch_intfs.get("swp2s0.20").unwrap().vlan.as_u16();
+        assert_ne!(expected_int_vid, 20);
+
+        // Valid external VID 20 on RoutedTrunk physical port -> translated to SubifInternalVid
+        let f_ok = TcFlowerFilter {
+            ifindex: 7, chain: TC_ACL_CHAIN, pref: 100, handle: 1,
+            proto: TcFlowerProto::Ipv4, vlan_id: Some(20),
+            src_ip4: None, dst_ip4: None, src_ip6: None, dst_ip6: None,
+            ip_proto: Some(6), l4_src_port: None, l4_dst_port: Some(L4PortMatch::Exact(179)),
+            icmp_type_code: None, action: TcFlowerAction::Drop, unsupported_attrs: Vec::new(),
+        };
+        rec.apply_event(&mut dry, NetlinkEvent::TcFlowerAdd(f_ok)).unwrap();
+        let installed = rec.tc_acl_entries.get(&(7, 100, 1)).expect("translated filter must install");
+        let spec = dry.field_entries.iter().find(|e| e.entry_id == installed.eid).unwrap();
+        match &spec.rule {
+            FieldRule::Ipv4Sec { forwarding_vlan, .. } => assert_eq!(*forwarding_vlan, Some(expected_int_vid)),
+            other => panic!("expected Ipv4Sec, got {:?}", other),
+        }
+
+        // Non-existent external VID 99 on RoutedTrunk physical port -> fails closed
+        let f_bad = TcFlowerFilter {
+            ifindex: 7, chain: TC_ACL_CHAIN, pref: 101, handle: 1,
+            proto: TcFlowerProto::Ipv4, vlan_id: Some(99),
+            src_ip4: None, dst_ip4: None, src_ip6: None, dst_ip6: None,
+            ip_proto: Some(6), l4_src_port: None, l4_dst_port: Some(L4PortMatch::Exact(179)),
+            icmp_type_code: None, action: TcFlowerAction::Drop, unsupported_attrs: Vec::new(),
+        };
+        rec.apply_event(&mut dry, NetlinkEvent::TcFlowerAdd(f_bad)).unwrap();
+        assert!(!rec.tc_acl_entries.contains_key(&(7, 101, 1)));
     }
 }

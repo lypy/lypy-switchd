@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "openbcm"), allow(dead_code))]
 
 pub mod config;
+pub mod copp;
 pub mod netlink;
 pub mod platform;
 pub mod replay;

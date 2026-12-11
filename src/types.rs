@@ -1106,11 +1106,25 @@ pub enum RouteAction {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FieldIpType {
+    Ipv4Any,
+    Ipv6,
+    NonIp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum L4PortMatch {
+    Exact(u16),
+    Range { min: u16, max: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FieldGroupId {
     Ipv4Sec = 2,
     Ipv6Sec = 3,
     ControlPlane = 4,
     L2Ebtables = 5,
+    EgressCpuCopp = 6,
 }
 
 impl FieldGroupId {
@@ -1124,14 +1138,16 @@ impl FieldGroupId {
             FieldGroupId::Ipv6Sec => 102,
             FieldGroupId::ControlPlane => 101,
             FieldGroupId::L2Ebtables => 100,
+            FieldGroupId::EgressCpuCopp => 99,
         }
     }
 
-    pub const ALL: [FieldGroupId; 4] = [
+    pub const ALL: [FieldGroupId; 5] = [
         FieldGroupId::Ipv4Sec,
         FieldGroupId::Ipv6Sec,
         FieldGroupId::ControlPlane,
         FieldGroupId::L2Ebtables,
+        FieldGroupId::EgressCpuCopp,
     ];
 }
 
@@ -1161,19 +1177,19 @@ impl PolicerSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FieldActionKind {
     Drop,
     CopyToCpu,
     SetClass(u32),
     Police {
-        policer: Option<PolicerSpec>,
+        policer: PolicerSpec,
         class_id: Option<u32>,
     },
     Accept,
 }
 
-/// Per-group IFP rule whose variants expose only qualifiers supported by that group's Tomahawk 1 QSET.
+/// Per-group Field Processor rule whose variants expose only qualifiers supported by that group's Tomahawk 1 QSET.
 ///
 /// Attempting to supply an IPv4 qualifier on an IPv6 security group fails to compile:
 /// ```compile_fail
@@ -1181,6 +1197,7 @@ pub enum FieldActionKind {
 /// use lypy_switchd::types::{FieldActionKind, FieldRule};
 /// let _ = FieldRule::Ipv6Sec {
 ///     in_port: None,
+///     cpu_dest_only: false,
 ///     src_ip: Some((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED)),
 ///     dst_ip6: None,
 ///     ip_proto: None,
@@ -1190,40 +1207,56 @@ pub enum FieldActionKind {
 ///     action: FieldActionKind::Drop,
 /// };
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FieldRule {
     Ipv4Sec {
         in_port: Option<LogicalPort>,
+        forwarding_vlan: Option<u16>,
+        cpu_dest_only: bool,
         src_ip: Option<(Ipv4Addr, Ipv4Addr)>,
         dst_ip: Option<(Ipv4Addr, Ipv4Addr)>,
         ip_proto: Option<u8>,
-        l4_src_port: Option<(u16, u16)>,
-        l4_dst_port: Option<(u16, u16)>,
+        l4_src_port: Option<L4PortMatch>,
+        l4_dst_port: Option<L4PortMatch>,
         icmp_type_code: Option<(u16, u16)>,
         action: FieldActionKind,
     },
     Ipv6Sec {
         in_port: Option<LogicalPort>,
+        forwarding_vlan: Option<u16>,
+        cpu_dest_only: bool,
         src_ip6: Option<(Ipv6Addr, Ipv6Addr)>,
         dst_ip6: Option<(Ipv6Addr, Ipv6Addr)>,
         ip_proto: Option<u8>,
-        l4_src_port: Option<(u16, u16)>,
-        l4_dst_port: Option<(u16, u16)>,
+        l4_src_port: Option<L4PortMatch>,
+        l4_dst_port: Option<L4PortMatch>,
         icmp_type_code: Option<(u16, u16)>,
         action: FieldActionKind,
     },
     ControlPlane {
         in_port: Option<LogicalPort>,
+        ip_type: Option<FieldIpType>,
+        cpu_dest_only: bool,
+        dst_class_l3: Option<(u32, u32)>,
+        my_station_hit: Option<bool>,
+        dst_ip: Option<(Ipv4Addr, Ipv4Addr)>,
         ip_proto: Option<u8>,
-        l4_src_port: Option<(u16, u16)>,
-        l4_dst_port: Option<(u16, u16)>,
+        l4_src_port: Option<L4PortMatch>,
+        l4_dst_port: Option<L4PortMatch>,
         icmp_type_code: Option<(u16, u16)>,
         action: FieldActionKind,
     },
     L2Ebtables {
         in_port: Option<LogicalPort>,
+        ip_type: Option<FieldIpType>,
+        cpu_dest_only: bool,
+        my_station_hit: Option<bool>,
         ether_type: Option<u16>,
         dst_mac: Option<([u8; 6], [u8; 6])>,
+        action: FieldActionKind,
+    },
+    EgressCpuCopp {
+        cpu_queue: Option<u8>,
         action: FieldActionKind,
     },
 }
@@ -1235,6 +1268,7 @@ impl FieldRule {
             FieldRule::Ipv6Sec { .. } => FieldGroupId::Ipv6Sec,
             FieldRule::ControlPlane { .. } => FieldGroupId::ControlPlane,
             FieldRule::L2Ebtables { .. } => FieldGroupId::L2Ebtables,
+            FieldRule::EgressCpuCopp { .. } => FieldGroupId::EgressCpuCopp,
         }
     }
 
@@ -1243,8 +1277,127 @@ impl FieldRule {
             FieldRule::Ipv4Sec { action, .. }
             | FieldRule::Ipv6Sec { action, .. }
             | FieldRule::ControlPlane { action, .. }
-            | FieldRule::L2Ebtables { action, .. } => action,
+            | FieldRule::L2Ebtables { action, .. }
+            | FieldRule::EgressCpuCopp { action, .. } => action,
         }
+    }
+
+    pub const fn ip_type(&self) -> Option<FieldIpType> {
+        match self {
+            FieldRule::Ipv4Sec { .. } => Some(FieldIpType::Ipv4Any),
+            FieldRule::Ipv6Sec { .. } => Some(FieldIpType::Ipv6),
+            FieldRule::ControlPlane { ip_type, .. }
+            | FieldRule::L2Ebtables { ip_type, .. } => *ip_type,
+            FieldRule::EgressCpuCopp { .. } => None,
+        }
+    }
+
+    pub const fn is_cpu_scoped(&self) -> bool {
+        match self {
+            FieldRule::EgressCpuCopp { .. } => true,
+            FieldRule::Ipv4Sec { cpu_dest_only, .. }
+            | FieldRule::Ipv6Sec { cpu_dest_only, .. }
+            | FieldRule::ControlPlane { cpu_dest_only, .. }
+            | FieldRule::L2Ebtables { cpu_dest_only, .. } => *cpu_dest_only,
+        }
+    }
+}
+
+/// Hardware-offloadable stateless ingress tc flower wire ACL chain.
+pub const TC_ACL_CHAIN: u32 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TcFlowerProto {
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TcFlowerAction {
+    Pass,
+    Drop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TcFlowerFilter {
+    pub ifindex: i32,
+    pub chain: u32,
+    pub pref: u16,
+    pub handle: u32,
+    pub proto: TcFlowerProto,
+    pub vlan_id: Option<u16>,
+    pub src_ip4: Option<(Ipv4Addr, Ipv4Addr)>,
+    pub dst_ip4: Option<(Ipv4Addr, Ipv4Addr)>,
+    pub src_ip6: Option<(Ipv6Addr, Ipv6Addr)>,
+    pub dst_ip6: Option<(Ipv6Addr, Ipv6Addr)>,
+    pub ip_proto: Option<u8>,
+    pub l4_src_port: Option<L4PortMatch>,
+    pub l4_dst_port: Option<L4PortMatch>,
+    pub icmp_type_code: Option<(u16, u16)>,
+    pub action: TcFlowerAction,
+    pub unsupported_attrs: Vec<String>,
+}
+
+impl TcFlowerFilter {
+    pub const fn hw_priority(&self) -> i32 {
+        ((65_535i32 - self.pref as i32) << 8) - ((self.handle & 0xff) as i32)
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        parts.push(match self.proto {
+            TcFlowerProto::Ipv4 => "ip".to_string(),
+            TcFlowerProto::Ipv6 => "ipv6".to_string(),
+        });
+        if let Some(vid) = self.vlan_id {
+            parts.push(format!("vlan_id={}", vid));
+        }
+        if let Some((ip, mask)) = self.src_ip4 {
+            parts.push(format!("src={}/{}", ip, u32::from(mask).count_ones()));
+        }
+        if let Some((ip, mask)) = self.dst_ip4 {
+            parts.push(format!("dst={}/{}", ip, u32::from(mask).count_ones()));
+        }
+        if let Some((ip, mask)) = self.src_ip6 {
+            let bits: u32 = mask.octets().iter().map(|b| b.count_ones()).sum();
+            parts.push(format!("src={}/{}", ip, bits));
+        }
+        if let Some((ip, mask)) = self.dst_ip6 {
+            let bits: u32 = mask.octets().iter().map(|b| b.count_ones()).sum();
+            parts.push(format!("dst={}/{}", ip, bits));
+        }
+        if let Some(p) = self.ip_proto {
+            let pname = match p {
+                1 => "icmp".to_string(),
+                6 => "tcp".to_string(),
+                17 => "udp".to_string(),
+                58 => "icmpv6".to_string(),
+                other => other.to_string(),
+            };
+            parts.push(format!("proto={}", pname));
+        }
+        if let Some(sp) = self.l4_src_port {
+            match sp {
+                L4PortMatch::Exact(v) => parts.push(format!("sport={}", v)),
+                L4PortMatch::Range { min, max } => parts.push(format!("sport={}-{}", min, max)),
+            }
+        }
+        if let Some(dp) = self.l4_dst_port {
+            match dp {
+                L4PortMatch::Exact(v) => parts.push(format!("dport={}", v)),
+                L4PortMatch::Range { min, max } => parts.push(format!("dport={}-{}", min, max)),
+            }
+        }
+        if let Some((data, mask)) = self.icmp_type_code {
+            let ty = data >> 8;
+            let code = data & 0xff;
+            if (mask & 0xff) != 0 {
+                parts.push(format!("icmp={}/{}", ty, code));
+            } else {
+                parts.push(format!("icmp_type={}", ty));
+            }
+        }
+        parts.join(" ")
     }
 }
 
