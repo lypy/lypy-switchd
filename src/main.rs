@@ -545,7 +545,7 @@ impl DiagSocket {
         })
     }
 
-    fn poll_once<B: sdk::DataplaneBackend>(&self, rec: &SwitchReconciler, backend: &mut B, unit: i32) {
+    fn poll_once<B: sdk::DataplaneBackend>(&self, rec: &mut SwitchReconciler, backend: &mut B, unit: i32) {
         const MAX_CMDS_PER_TICK: usize = 16;
         for _ in 0..MAX_CMDS_PER_TICK {
             match self.listener.accept() {
@@ -563,7 +563,7 @@ impl DiagSocket {
 
     fn handle_client<B: sdk::DataplaneBackend>(
         stream: &mut UnixStream,
-        rec: &SwitchReconciler,
+        rec: &mut SwitchReconciler,
         backend: &mut B,
         unit: i32,
     ) {
@@ -653,8 +653,7 @@ impl DiagSocket {
             return;
         }
 
-        if cmd == "tc-acl show" {
-            let output = rec.format_tc_acl_show(backend);
+        if let Some(output) = rec.handle_diag_cmd(backend, cmd) {
             let _ = stream.write_all(output.as_bytes());
         } else {
             match backend.run_diag_cmd_capture(unit, cmd) {
@@ -738,7 +737,7 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
                 eprintln!("WARN: netlink poll error: {}", e);
             }
         }
-        diag_sock.poll_once(&rec, &mut bcm, 0);
+        diag_sock.poll_once(&mut rec, &mut bcm, 0);
         if let Some(ref rx) = sflow_rx {
             let mut batch = Vec::new();
             while batch.len() < 512 {
@@ -984,7 +983,9 @@ mod diag_socket_tests {
         let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "diag.sock mode must be 0600");
 
-        let rec = SwitchReconciler::new(0);
+        let mut rec = SwitchReconciler::new(0);
+        rec.port_map
+            .insert("swp32".to_string(), lypy_switchd::types::LogicalPort::try_new(128).unwrap());
         let mut dry = DryRunBackend::new();
         dry.diag_responses
             .insert("fp show".to_string(), "FP table output\n".to_string());
@@ -992,7 +993,7 @@ mod diag_socket_tests {
         let mut c1 = UnixStream::connect(&sock_path).unwrap();
         c1.write_all(b"  fp show  \n").unwrap();
         c1.flush().unwrap();
-        sock.poll_once(&rec, &mut dry, 0);
+        sock.poll_once(&mut rec, &mut dry, 0);
         let mut resp1 = String::new();
         c1.read_to_string(&mut resp1).unwrap();
         assert_eq!(resp1, "FP table output\n");
@@ -1001,15 +1002,34 @@ mod diag_socket_tests {
         let mut c_tc = UnixStream::connect(&sock_path).unwrap();
         c_tc.write_all(b"tc-acl show\n").unwrap();
         c_tc.flush().unwrap();
-        sock.poll_once(&rec, &mut dry, 0);
+        sock.poll_once(&mut rec, &mut dry, 0);
         let mut resp_tc = String::new();
         c_tc.read_to_string(&mut resp_tc).unwrap();
         assert!(resp_tc.contains("No tc chain 100 hardware ACLs installed"), "got: {}", resp_tc);
 
+        let mut c_pset = UnixStream::connect(&sock_path).unwrap();
+        c_pset.write_all(b"port-set swp32 autoneg on duplex half pause-tx on pause-rx off fec rs\n").unwrap();
+        c_pset.flush().unwrap();
+        sock.poll_once(&mut rec, &mut dry, 0);
+        let mut resp_pset = String::new();
+        c_pset.read_to_string(&mut resp_pset).unwrap();
+        assert_eq!(resp_pset, "OK\n");
+
+        let mut c_pget = UnixStream::connect(&sock_path).unwrap();
+        c_pget.write_all(b"port-get swp32\n").unwrap();
+        c_pget.flush().unwrap();
+        sock.poll_once(&mut rec, &mut dry, 0);
+        let mut resp_pget = String::new();
+        c_pget.read_to_string(&mut resp_pget).unwrap();
+        assert_eq!(
+            resp_pget,
+            "port=swp32 lp=128 autoneg=on duplex=half pause_tx=on pause_rx=off fec=rs\n"
+        );
+
         let mut c2 = UnixStream::connect(&sock_path).unwrap();
         c2.write_all(b"   \n").unwrap();
         c2.flush().unwrap();
-        sock.poll_once(&rec, &mut dry, 0);
+        sock.poll_once(&mut rec, &mut dry, 0);
         let mut resp2 = String::new();
         c2.read_to_string(&mut resp2).unwrap();
         assert!(resp2.starts_with("ERROR: empty command"), "got: {}", resp2);
@@ -1018,7 +1038,7 @@ mod diag_socket_tests {
         let long_cmd = format!("{}\n", "a".repeat(513));
         c3.write_all(long_cmd.as_bytes()).unwrap();
         c3.flush().unwrap();
-        sock.poll_once(&rec, &mut dry, 0);
+        sock.poll_once(&mut rec, &mut dry, 0);
         let mut resp3 = String::new();
         c3.read_to_string(&mut resp3).unwrap();
         assert!(resp3.starts_with("ERROR: command exceeds 512 bytes"), "got: {}", resp3);

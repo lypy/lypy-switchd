@@ -58,6 +58,8 @@ pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
 pub const IFLA_LINK: u16 = 5;
 pub const IFLA_MASTER: u16 = 10;
+pub const IFLA_PROTINFO: u16 = 12;
+pub const IFLA_BRPORT_STATE: u16 = 1;
 pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_INFO_KIND: u16 = 1;
 pub const IFLA_INFO_DATA: u16 = 2;
@@ -323,6 +325,7 @@ unsafe extern "C" {
 pub enum LinkKind {
     Physical,
     Loopback,
+    Dummy,
     Bridge,
     Vlan,
     Vrf,
@@ -390,6 +393,7 @@ pub enum NetlinkEvent {
     DelLink { ifindex: i32, ifname: String },
     BridgeVlan(BridgeVlanInfo),
     BridgeVlanDel { ifname: String, vids: Vec<BridgeVid> },
+    BridgePortStp { ifname: String, state: u8 },
     NewAddr(AddrInfo),
     DelAddr(AddrInfo),
     NewNeigh(NeighInfo),
@@ -819,9 +823,7 @@ pub fn parse_netlink_buffer(
                 }
             }
             RTM_NEWLINK | RTM_DELLINK => {
-                if let Some(ev) = parse_link_msg(hdr.nlmsg_type == RTM_DELLINK, payload, ifmap, vrfmap) {
-                    events.push(ev);
-                }
+                parse_link_msg(hdr.nlmsg_type == RTM_DELLINK, payload, ifmap, vrfmap, &mut events);
             }
             RTM_NEWADDR | RTM_DELADDR => {
                 if let Some(ev) = parse_addr_msg(hdr.nlmsg_type == RTM_DELADDR, payload, ifmap) {
@@ -1185,18 +1187,28 @@ fn parse_link_msg(
     payload: &[u8],
     ifmap: &mut BTreeMap<i32, String>,
     vrfmap: &mut BTreeMap<u32, String>,
-) -> Option<NetlinkEvent> {
-    let ifi = read_struct::<IfInfoMsg>(payload)?;
+    out: &mut Vec<NetlinkEvent>,
+) {
+    let Some(ifi) = read_struct::<IfInfoMsg>(payload) else {
+        return;
+    };
     let attrs = iter_attrs(&payload[std::mem::size_of::<IfInfoMsg>()..]);
     if ifi.ifi_family == AF_BRIDGE {
         let mut ifname = ifmap.get(&ifi.ifi_index).cloned().unwrap_or_default();
         let mut vlans = Vec::new();
         let mut untagged_vlans = Vec::new();
         let mut pvid = None;
+        let mut stp_state: Option<u8> = None;
         let mut range_start: Option<u16> = None;
         for (t, v) in &attrs {
             if *t == IFLA_IFNAME {
                 ifname = parse_cstr(v);
+            } else if *t == IFLA_PROTINFO {
+                for (pt, pv) in iter_attrs(v) {
+                    if pt == IFLA_BRPORT_STATE && !pv.is_empty() {
+                        stp_state = Some(pv[0]);
+                    }
+                }
             } else if *t == IFLA_AF_SPEC {
                 for (bt, bv) in iter_attrs(v) {
                     if bt == IFLA_BRIDGE_VLAN_INFO && bv.len() >= 4 {
@@ -1209,43 +1221,75 @@ fn parse_link_msg(
                         if (flags & BRIDGE_VLAN_INFO_RANGE_END) != 0 {
                             let start = range_start.take().unwrap_or(vid);
                             for x in start..=vid {
-                                if let Ok(bvid) = BridgeVid::try_new(x) {
-                                    vlans.push(bvid);
-                                    if (flags & BRIDGE_VLAN_INFO_UNTAGGED) != 0 {
-                                        untagged_vlans.push(bvid);
+                                match BridgeVid::try_new(x) {
+                                    Ok(bvid) => {
+                                        vlans.push(bvid);
+                                        if (flags & BRIDGE_VLAN_INFO_UNTAGGED) != 0 {
+                                            untagged_vlans.push(bvid);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if (3600..=4094).contains(&x) {
+                                            eprintln!(
+                                                "WARN: ignoring reserved bridge VLAN {} on {}: {}",
+                                                x, ifname, err
+                                            );
+                                        }
                                     }
                                 }
                             }
                             continue;
                         }
-                        if let Ok(bvid) = BridgeVid::try_new(vid) {
-                            vlans.push(bvid);
-                            if (flags & BRIDGE_VLAN_INFO_PVID) != 0 {
-                                pvid = Some(bvid);
+                        match BridgeVid::try_new(vid) {
+                            Ok(bvid) => {
+                                vlans.push(bvid);
+                                if (flags & BRIDGE_VLAN_INFO_PVID) != 0 {
+                                    pvid = Some(bvid);
+                                }
+                                if (flags & BRIDGE_VLAN_INFO_UNTAGGED) != 0 {
+                                    untagged_vlans.push(bvid);
+                                }
                             }
-                            if (flags & BRIDGE_VLAN_INFO_UNTAGGED) != 0 {
-                                untagged_vlans.push(bvid);
+                            Err(err) => {
+                                if (3600..=4094).contains(&vid) {
+                                    eprintln!(
+                                        "WARN: ignoring reserved bridge VLAN {} on {}: {}",
+                                        vid, ifname, err
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        if ifname.is_empty() || vlans.is_empty() {
-            return None;
+        if ifname.is_empty() {
+            return;
         }
-        if is_del {
-            return Some(NetlinkEvent::BridgeVlanDel {
-                ifname,
-                vids: vlans,
-            });
+        if !is_del {
+            if let Some(state) = stp_state {
+                out.push(NetlinkEvent::BridgePortStp {
+                    ifname: ifname.clone(),
+                    state,
+                });
+            }
         }
-        return Some(NetlinkEvent::BridgeVlan(BridgeVlanInfo {
-            ifname,
-            vlans,
-            untagged_vlans,
-            pvid,
-        }));
+        if !vlans.is_empty() {
+            if is_del {
+                out.push(NetlinkEvent::BridgeVlanDel {
+                    ifname,
+                    vids: vlans,
+                });
+            } else {
+                out.push(NetlinkEvent::BridgeVlan(BridgeVlanInfo {
+                    ifname,
+                    vlans,
+                    untagged_vlans,
+                    pvid,
+                }));
+            }
+        }
+        return;
     }
     let mut ifname = String::new();
     let mut mac: Option<UnicastMac> = None;
@@ -1295,6 +1339,7 @@ fn parse_link_msg(
                 }
                 kind = match kind_str.as_str() {
                     "bridge" => LinkKind::Bridge,
+                    "dummy" => LinkKind::Dummy,
                     "vlan" => LinkKind::Vlan,
                     "vrf" => LinkKind::Vrf,
                     _ => kind,
@@ -1320,10 +1365,11 @@ fn parse_link_msg(
             ifmap.remove(&ifi.ifi_index);
             ifname
         };
-        return Some(NetlinkEvent::DelLink {
+        out.push(NetlinkEvent::DelLink {
             ifindex: ifi.ifi_index,
             ifname: name,
         });
+        return;
     }
 
     if !ifname.is_empty() {
@@ -1337,7 +1383,7 @@ fn parse_link_msg(
     let link_ifname = link_idx.and_then(|i| ifmap.get(&i).cloned());
     let master_ifname = master_idx.and_then(|i| ifmap.get(&i).cloned());
 
-    Some(NetlinkEvent::NewLink(LinkInfo {
+    out.push(NetlinkEvent::NewLink(LinkInfo {
         ifindex: ifi.ifi_index,
         ifname,
         mac,
@@ -1348,7 +1394,7 @@ fn parse_link_msg(
         kind,
         vlan_id,
         vrf_table,
-    }))
+    }));
 }
 
 fn parse_addr_msg(
@@ -2485,5 +2531,91 @@ mod tests {
         let mut v6_long = [0u8; 17];
         v6_long[..16].copy_from_slice(&v6_bytes);
         assert_eq!(parse_ip(AF_INET6, &v6_long), None);
+    }
+
+    #[test]
+    fn parses_af_bridge_protinfo_stp_with_and_without_vlans_and_dummy_kind() {
+        let mut ifmap = BTreeMap::new();
+        let mut vrfmap = BTreeMap::new();
+        ifmap.insert(10, "swp31s0".to_string());
+
+        let make_bridge_msg = |stp_state: Option<u8>, vids: &[(u16, u16)]| {
+            let mut body = Vec::new();
+            let ifi = IfInfoMsg {
+                ifi_family: AF_BRIDGE,
+                ifi_pad: 0,
+                ifi_type: 0,
+                ifi_index: 10,
+                ifi_flags: 1,
+                ifi_change: 0,
+            };
+            let ifi_bytes = unsafe {
+                std::slice::from_raw_parts(&ifi as *const IfInfoMsg as *const u8, std::mem::size_of::<IfInfoMsg>())
+            };
+            body.extend_from_slice(ifi_bytes);
+            if let Some(st) = stp_state {
+                let mut prot = Vec::new();
+                append_nla(&mut prot, IFLA_BRPORT_STATE, &[st]);
+                append_nla(&mut body, IFLA_PROTINFO | NLA_F_NESTED, &prot);
+            }
+            if !vids.is_empty() {
+                let mut spec = Vec::new();
+                for &(flags, vid) in vids {
+                    let mut vinfo = [0u8; 4];
+                    vinfo[0..2].copy_from_slice(&flags.to_ne_bytes());
+                    vinfo[2..4].copy_from_slice(&vid.to_ne_bytes());
+                    append_nla(&mut spec, IFLA_BRIDGE_VLAN_INFO, &vinfo);
+                }
+                append_nla(&mut body, IFLA_AF_SPEC | NLA_F_NESTED, &spec);
+            }
+            wrap_nlmsg(RTM_NEWLINK, &body)
+        };
+
+        // Case 1: STP state only (no VLANs) must NOT be dropped
+        let buf1 = make_bridge_msg(Some(4), &[]);
+        let (evs1, _) = parse_netlink_buffer(&buf1, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(evs1, vec![NetlinkEvent::BridgePortStp { ifname: "swp31s0".to_string(), state: 4 }]);
+
+        // Case 2: Both STP state and VLAN (plus reserved VLAN 3605 ignored with warning)
+        let buf2 = make_bridge_msg(Some(3), &[(0, 1121), (0, 3605)]);
+        let (evs2, _) = parse_netlink_buffer(&buf2, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(evs2.len(), 2);
+        assert_eq!(evs2[0], NetlinkEvent::BridgePortStp { ifname: "swp31s0".to_string(), state: 3 });
+        match &evs2[1] {
+            NetlinkEvent::BridgeVlan(bv) => {
+                assert_eq!(bv.ifname, "swp31s0");
+                assert_eq!(bv.vlans, vec![BridgeVid::try_new(1121).unwrap()]);
+            }
+            other => panic!("expected BridgeVlan, got {:?}", other),
+        }
+
+        // Case 3: IFLA_INFO_KIND = "dummy" -> LinkKind::Dummy
+        let mut body3 = Vec::new();
+        let ifi3 = IfInfoMsg {
+            ifi_family: 0,
+            ifi_pad: 0,
+            ifi_type: 0,
+            ifi_index: 99,
+            ifi_flags: 1,
+            ifi_change: 0,
+        };
+        let ifi3_bytes = unsafe {
+            std::slice::from_raw_parts(&ifi3 as *const IfInfoMsg as *const u8, std::mem::size_of::<IfInfoMsg>())
+        };
+        body3.extend_from_slice(ifi3_bytes);
+        append_nla(&mut body3, IFLA_IFNAME, b"dummy0 ");
+        let mut linfo = Vec::new();
+        append_nla(&mut linfo, IFLA_INFO_KIND, b"dummy ");
+        append_nla(&mut body3, IFLA_LINKINFO | NLA_F_NESTED, &linfo);
+        let buf3 = wrap_nlmsg(RTM_NEWLINK, &body3);
+        let (evs3, _) = parse_netlink_buffer(&buf3, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(evs3.len(), 1);
+        match &evs3[0] {
+            NetlinkEvent::NewLink(li) => {
+                assert_eq!(li.ifname, "dummy0");
+                assert_eq!(li.kind, LinkKind::Dummy);
+            }
+            other => panic!("expected NewLink dummy0, got {:?}", other),
+        }
     }
 }

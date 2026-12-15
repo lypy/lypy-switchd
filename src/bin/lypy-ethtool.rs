@@ -1,17 +1,22 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::time::Duration;
 
 use lypy_switchd::boards::detect_board_from_sysfs_at;
+use lypy_switchd::config::PortFec;
 use lypy_switchd::platform::{
     QsfpChannelFlags, QsfpDomFlags, QsfpDomReadings, QsfpEepromSummary, RUNTIME_QSFP_I2C_DIR,
     parse_port_cage_and_subport, parse_sff8436_eeprom,
 };
 
 const DEFAULT_PORT_STATS_PATH: &str = "/run/lypy-switchd/port-stats.json";
+const DEFAULT_DIAG_SOCK_PATH: &str = "/run/lypy-switchd/diag.sock";
 const DEFAULT_SYSFS_ROOT: &str = "/sys";
 const DEFAULT_REAL_ETHTOOL: &str = "/usr/sbin/ethtool.distrib";
 const MAX_QSFP_EEPROM_BYTES: u64 = 640;
@@ -20,33 +25,182 @@ const MAX_QSFP_EEPROM_BYTES: u64 = 640;
 enum EthtoolAction {
     Stats { ifname: String },
     ModuleInfo { ifname: String, cage: u8 },
+    SetPort { ifname: String, cmd: String },
+    ShowPause { ifname: String },
+    ShowFec { ifname: String },
+    Noop,
+    Error(String),
     PassThrough,
 }
 
 fn classify_args(args: &[String]) -> EthtoolAction {
-    if args.len() != 2 {
+    if args.len() < 2 {
         return EthtoolAction::PassThrough;
     }
     let flag = args[0].as_str();
     let ifname = args[1].as_str();
+    if parse_port_cage_and_subport(ifname).is_none() {
+        return EthtoolAction::PassThrough;
+    }
+    if args.len() == 2 {
+        return match flag {
+            "-S" | "--statistics" => EthtoolAction::Stats {
+                ifname: ifname.to_string(),
+            },
+            "-m" | "--module-info" | "--dump-module-eeprom" => {
+                if let Some((cage, _subport)) = parse_port_cage_and_subport(ifname) {
+                    EthtoolAction::ModuleInfo {
+                        ifname: ifname.to_string(),
+                        cage,
+                    }
+                } else {
+                    EthtoolAction::PassThrough
+                }
+            }
+            "-a" | "--show-pause" => EthtoolAction::ShowPause {
+                ifname: ifname.to_string(),
+            },
+            "--show-fec" => EthtoolAction::ShowFec {
+                ifname: ifname.to_string(),
+            },
+            _ => EthtoolAction::PassThrough,
+        };
+    }
+
     match flag {
-        "-S" | "--statistics" => {
-            if parse_port_cage_and_subport(ifname).is_some() {
-                EthtoolAction::Stats {
-                    ifname: ifname.to_string(),
+        "-s" | "--change" => {
+            let rest = &args[2..];
+            if rest.len() % 2 != 0 {
+                return EthtoolAction::Error(format!(
+                    "invalid -s arguments for {}: expected key/value pairs",
+                    ifname
+                ));
+            }
+            let mut parts: Vec<String> = Vec::new();
+            let mut saw_speed = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let k = rest[i].as_str();
+                let v = rest[i + 1].as_str();
+                match k {
+                    "autoneg" => match v {
+                        "on" | "off" => parts.push(format!("autoneg {}", v)),
+                        _ => {
+                            return EthtoolAction::Error(format!(
+                                "invalid autoneg '{}' (expected on|off)",
+                                v
+                            ));
+                        }
+                    },
+                    "duplex" => match v {
+                        "full" | "half" => parts.push(format!("duplex {}", v)),
+                        _ => {
+                            return EthtoolAction::Error(format!(
+                                "invalid duplex '{}' (expected full|half)",
+                                v
+                            ));
+                        }
+                    },
+                    "speed" => {
+                        if v.parse::<u32>().is_err() {
+                            return EthtoolAction::Error(format!("invalid speed '{}'", v));
+                        }
+                        saw_speed = true;
+                    }
+                    _ => return EthtoolAction::PassThrough,
+                }
+                i += 2;
+            }
+            if parts.is_empty() {
+                if saw_speed {
+                    EthtoolAction::Noop
+                } else {
+                    EthtoolAction::PassThrough
                 }
             } else {
-                EthtoolAction::PassThrough
+                EthtoolAction::SetPort {
+                    ifname: ifname.to_string(),
+                    cmd: format!("port-set {} {}", ifname, parts.join(" ")),
+                }
             }
         }
-        "-m" | "--module-info" | "--dump-module-eeprom" => {
-            if let Some((cage, _subport)) = parse_port_cage_and_subport(ifname) {
-                EthtoolAction::ModuleInfo {
-                    ifname: ifname.to_string(),
-                    cage,
+        "-A" | "--pause" => {
+            let rest = &args[2..];
+            if rest.len() % 2 != 0 {
+                return EthtoolAction::Error(format!(
+                    "invalid -A arguments for {}: expected key/value pairs",
+                    ifname
+                ));
+            }
+            let mut parts: Vec<String> = Vec::new();
+            let mut saw_autoneg = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let k = rest[i].as_str();
+                let v = rest[i + 1].as_str();
+                match k {
+                    "rx" => match v {
+                        "on" | "off" => parts.push(format!("pause-rx {}", v)),
+                        _ => {
+                            return EthtoolAction::Error(format!(
+                                "invalid rx pause '{}' (expected on|off)",
+                                v
+                            ));
+                        }
+                    },
+                    "tx" => match v {
+                        "on" | "off" => parts.push(format!("pause-tx {}", v)),
+                        _ => {
+                            return EthtoolAction::Error(format!(
+                                "invalid tx pause '{}' (expected on|off)",
+                                v
+                            ));
+                        }
+                    },
+                    "autoneg" => match v {
+                        "on" | "off" => saw_autoneg = true,
+                        _ => {
+                            return EthtoolAction::Error(format!(
+                                "invalid pause autoneg '{}' (expected on|off)",
+                                v
+                            ));
+                        }
+                    },
+                    other => {
+                        return EthtoolAction::Error(format!(
+                            "unsupported -A parameter '{}' for {}",
+                            other, ifname
+                        ));
+                    }
+                }
+                i += 2;
+            }
+            if parts.is_empty() {
+                if saw_autoneg {
+                    EthtoolAction::Noop
+                } else {
+                    EthtoolAction::Error(format!("no pause parameters specified for {}", ifname))
                 }
             } else {
-                EthtoolAction::PassThrough
+                EthtoolAction::SetPort {
+                    ifname: ifname.to_string(),
+                    cmd: format!("port-set {} {}", ifname, parts.join(" ")),
+                }
+            }
+        }
+        "--set-fec" => {
+            if args.len() != 4 || args[2] != "encoding" {
+                return EthtoolAction::Error(format!(
+                    "usage: ethtool --set-fec {} encoding <off|baser|rs|auto>",
+                    ifname
+                ));
+            }
+            match PortFec::parse_str(&args[3]) {
+                Ok(fec) => EthtoolAction::SetPort {
+                    ifname: ifname.to_string(),
+                    cmd: format!("port-set {} fec {}", ifname, fec.as_str()),
+                },
+                Err(e) => EthtoolAction::Error(e),
             }
         }
         _ => EthtoolAction::PassThrough,
@@ -539,6 +693,66 @@ fn exec_real_ethtool(args: &[String]) -> ! {
     process::exit(127);
 }
 
+fn diag_sock_path() -> PathBuf {
+    env::var_os("LYPY_DIAG_SOCK_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIAG_SOCK_PATH))
+}
+
+fn send_diag_cmd(sock_path: &Path, cmd: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("connect {}: {}", sock_path.display(), e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream
+        .write_all(format!("{}\n", cmd).as_bytes())
+        .map_err(|e| format!("write {}: {}", sock_path.display(), e))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush {}: {}", sock_path.display(), e))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("read {}: {}", sock_path.display(), e))?;
+    let trimmed = resp.trim();
+    if let Some(err) = trimmed.strip_prefix("ERROR:") {
+        return Err(err.trim().to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_port_get_kv(line: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for tok in line.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            out.insert(k.to_string(), v.to_string());
+        }
+    }
+    out
+}
+
+fn format_show_pause(ifname: &str, kv: &BTreeMap<String, String>) -> String {
+    let rx = kv.get("pause_rx").map(String::as_str).unwrap_or("off");
+    let tx = kv.get("pause_tx").map(String::as_str).unwrap_or("off");
+    format!(
+        "Pause parameters for {}:\nAutonegotiate:\toff\nRX:\t\t{}\nTX:\t\t{}\n",
+        ifname, rx, tx
+    )
+}
+
+fn format_show_fec(ifname: &str, kv: &BTreeMap<String, String>) -> Result<String, String> {
+    let raw = kv
+        .get("fec")
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing fec in port-get response for {}", ifname))?;
+    let fec = PortFec::parse_str(raw)?;
+    let label = fec.ethtool_str();
+    Ok(format!(
+        "FEC parameters for {}:\nConfigured FEC encodings: {}\nActive FEC encoding: {}\n",
+        ifname, label, label
+    ))
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match classify_args(&args) {
@@ -565,6 +779,40 @@ fn main() {
                     process::exit(1);
                 }
             }
+        }
+        EthtoolAction::SetPort { cmd, .. } => {
+            if let Err(e) = send_diag_cmd(&diag_sock_path(), &cmd) {
+                eprintln!("lypy-ethtool: {}", e);
+                process::exit(1);
+            }
+        }
+        EthtoolAction::ShowPause { ifname } => {
+            match send_diag_cmd(&diag_sock_path(), &format!("port-get {}", ifname)) {
+                Ok(resp) => {
+                    let kv = parse_port_get_kv(&resp);
+                    print!("{}", format_show_pause(&ifname, &kv));
+                }
+                Err(e) => {
+                    eprintln!("lypy-ethtool: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        EthtoolAction::ShowFec { ifname } => {
+            match send_diag_cmd(&diag_sock_path(), &format!("port-get {}", ifname))
+                .and_then(|resp| format_show_fec(&ifname, &parse_port_get_kv(&resp)))
+            {
+                Ok(out) => print!("{}", out),
+                Err(e) => {
+                    eprintln!("lypy-ethtool: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        EthtoolAction::Noop => {}
+        EthtoolAction::Error(msg) => {
+            eprintln!("lypy-ethtool: {}", msg);
+            process::exit(1);
         }
         EthtoolAction::PassThrough => {
             exec_real_ethtool(&args);
@@ -923,5 +1171,66 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_and_formats_set_pause_and_fec_cli_args() {
+        assert_eq!(
+            classify_args(&svec(&["-s", "swp1", "autoneg", "on", "duplex", "half", "speed", "10000"])),
+            EthtoolAction::SetPort {
+                ifname: "swp1".to_string(),
+                cmd: "port-set swp1 autoneg on duplex half".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_args(&svec(&["-s", "swp1", "speed", "100000"])),
+            EthtoolAction::Noop
+        );
+        assert_eq!(
+            classify_args(&svec(&["-s", "enp0s20", "autoneg", "on"])),
+            EthtoolAction::PassThrough
+        );
+        assert!(matches!(
+            classify_args(&svec(&["-s", "swp1", "duplex", "bogus"])),
+            EthtoolAction::Error(_)
+        ));
+
+        assert_eq!(
+            classify_args(&svec(&["-A", "swp30s1", "rx", "on", "tx", "off"])),
+            EthtoolAction::SetPort {
+                ifname: "swp30s1".to_string(),
+                cmd: "port-set swp30s1 pause-rx on pause-tx off".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_args(&svec(&["--show-pause", "swp30s1"])),
+            EthtoolAction::ShowPause {
+                ifname: "swp30s1".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_args(&svec(&["--set-fec", "swp32", "encoding", "rs"])),
+            EthtoolAction::SetPort {
+                ifname: "swp32".to_string(),
+                cmd: "port-set swp32 fec rs".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_args(&svec(&["--show-fec", "swp32"])),
+            EthtoolAction::ShowFec {
+                ifname: "swp32".to_string(),
+            }
+        );
+
+        let kv = parse_port_get_kv("port=swp32 lp=128 autoneg=off duplex=full pause_tx=on pause_rx=off fec=rs");
+        let pause_txt = format_show_pause("swp32", &kv);
+        assert!(pause_txt.contains("Pause parameters for swp32:"));
+        assert!(pause_txt.contains("RX:\t\toff"));
+        assert!(pause_txt.contains("TX:\t\ton"));
+
+        let fec_txt = format_show_fec("swp32", &kv).unwrap();
+        assert!(fec_txt.contains("FEC parameters for swp32:"));
+        assert!(fec_txt.contains("Configured FEC encodings: RS"));
+        assert!(fec_txt.contains("Active FEC encoding: RS"));
     }
 }

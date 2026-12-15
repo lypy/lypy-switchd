@@ -219,8 +219,8 @@ impl QctT7032Ix7 {
                     tx_pol_4b: wiring.tx_pol_4b,
                     rx_lane_map: wiring.rx_lane_map,
                     tx_lane_map: wiring.tx_lane_map,
-                    autoneg: cc.autoneg,
-                    duplex_full: cc.duplex_full,
+                    autoneg: cc.subports.get(s as usize).map(|sp| sp.autoneg).unwrap_or(cc.autoneg),
+                    duplex_full: cc.subports.get(s as usize).map(|sp| sp.duplex_full).unwrap_or(cc.duplex_full),
                     serdes_if_type,
                 });
             }
@@ -1036,6 +1036,7 @@ pbmp_xport_xe.0=0x1
             porttab: Vec::new(),
             datapath_cmds: Vec::new(),
             generated_bcm_text: None,
+            port_attrs: Default::default(),
         };
         ix7_cfg.bcm_params.insert("riot_enable".to_string(), "1".to_string());
         ix7_cfg.bcm_params.insert("l3_ecmp_levels".to_string(), "2".to_string());

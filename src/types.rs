@@ -426,7 +426,7 @@ pub enum InterfaceEgress {
     Direct(LogicalPort),
     BridgeSvi {
         vid: BridgeVid,
-        members: NonEmptyVec<LogicalPort>,
+        members: Vec<LogicalPort>,
     },
 }
 

@@ -172,8 +172,8 @@ impl QctT7032Ix1 {
                     tx_pol,
                     rx_lane_map: wiring.rx_lane_map,
                     tx_lane_map: wiring.tx_lane_map,
-                    autoneg: cc.autoneg,
-                    duplex_full: cc.duplex_full,
+                    autoneg: cc.subports.get(s as usize).map(|sp| sp.autoneg).unwrap_or(cc.autoneg),
+                    duplex_full: cc.subports.get(s as usize).map(|sp| sp.duplex_full).unwrap_or(cc.duplex_full),
                     serdes_if_type: wiring.serdes_if_type,
                 });
             }

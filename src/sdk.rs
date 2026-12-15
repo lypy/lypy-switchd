@@ -90,6 +90,18 @@ pub mod ffi {
 pub const BCM_SWITCH_HASH_L3: u32 = 134;
 pub const BCM_HASH_CRC16L_ARG: i32 = 3;
 pub const BCM_LINKSCAN_MODE_SW: i32 = 1;
+pub const BCM_E_UNAVAIL_CODE: i32 = -16;
+pub const BCM_STG_STP_DISABLE: i32 = 0;
+pub const BCM_STG_STP_BLOCK: i32 = 1;
+pub const BCM_STG_STP_LISTEN: i32 = 2;
+pub const BCM_STG_STP_LEARN: i32 = 3;
+pub const BCM_STG_STP_FORWARD: i32 = 4;
+pub const BCM_PORT_PHY_CONTROL_FORWARD_ERROR_CORRECTION: u32 = 74;
+pub const BCM_PORT_PHY_CONTROL_FORWARD_ERROR_CORRECTION_CL91: u32 = 319;
+pub const BCM_PORT_PHY_CONTROL_FORWARD_ERROR_CORRECTION_CL108: u32 = 353;
+pub const BCM_PORT_PHY_CONTROL_FEC_OFF: u32 = 0;
+pub const BCM_PORT_PHY_CONTROL_FEC_ON: u32 = 1;
+pub const BCM_PORT_PHY_CONTROL_FEC_AUTO: u32 = 2;
 
 #[repr(C)]
 pub struct kcom_chan_t {
@@ -155,6 +167,17 @@ unsafe extern "C" {
     ) -> c_int;
     fn bcm_port_speed_get(unit: c_int, port: ffi::bcm_port_t, speed: *mut c_int) -> c_int;
     fn bcm_port_pause_set(unit: c_int, port: ffi::bcm_port_t, pause_tx: c_int, pause_rx: c_int) -> c_int;
+    fn bcm_port_pause_get(unit: c_int, port: ffi::bcm_port_t, pause_tx: *mut c_int, pause_rx: *mut c_int) -> c_int;
+    fn bcm_port_frame_max_set(unit: c_int, port: ffi::bcm_port_t, size: c_int) -> c_int;
+    fn bcm_port_autoneg_set(unit: c_int, port: ffi::bcm_port_t, autoneg: c_int) -> c_int;
+    fn bcm_port_autoneg_get(unit: c_int, port: ffi::bcm_port_t, autoneg: *mut c_int) -> c_int;
+    fn bcm_port_duplex_set(unit: c_int, port: ffi::bcm_port_t, duplex: c_int) -> c_int;
+    fn bcm_port_duplex_get(unit: c_int, port: ffi::bcm_port_t, duplex: *mut c_int) -> c_int;
+    fn bcm_port_phy_control_set(unit: c_int, port: ffi::bcm_port_t, ctrl_type: u32, value: u32) -> c_int;
+    fn bcm_port_phy_control_get(unit: c_int, port: ffi::bcm_port_t, ctrl_type: u32, value: *mut u32) -> c_int;
+    fn bcm_l2_addr_delete_by_port(unit: c_int, modid: c_int, port: ffi::bcm_port_t, flags: u32) -> c_int;
+    fn bcm_l2_addr_delete_by_vlan(unit: c_int, vid: ffi::bcm_vlan_t, flags: u32) -> c_int;
+    fn bcm_l2_addr_delete_by_vlan_port(unit: c_int, vid: ffi::bcm_vlan_t, modid: c_int, port: ffi::bcm_port_t, flags: u32) -> c_int;
     fn bcm_port_untagged_priority_set(unit: c_int, port: ffi::bcm_port_t, priority: c_int) -> c_int;
     fn bcm_stat_custom_add(
         unit: c_int,
@@ -550,9 +573,22 @@ pub trait DataplaneBackend {
         vrf: SeededVrf,
         ingress_if: RifId,
     ) -> Result<(), SdkError>;
+    fn vlan_control_vlan_clear_ingress_if(
+        &mut self,
+        unit: i32,
+        vid: RifVlan,
+    ) -> Result<(), SdkError>;
     fn port_stp_set(&mut self, unit: i32, port: LogicalPort, state: i32) -> Result<(), SdkError>;
     fn port_untagged_vlan_set(&mut self, unit: i32, port: LogicalPort, pvid: PortPvid) -> Result<(), SdkError>;
+    fn port_frame_max_set(&mut self, unit: i32, port: LogicalPort, size: i32) -> Result<(), SdkError>;
     fn port_pause_set(&mut self, unit: i32, port: LogicalPort, pause_tx: bool, pause_rx: bool) -> Result<(), SdkError>;
+    fn port_pause_get(&mut self, unit: i32, port: LogicalPort) -> Result<(bool, bool), SdkError>;
+    fn port_autoneg_set(&mut self, unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError>;
+    fn port_autoneg_get(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError>;
+    fn port_duplex_set(&mut self, unit: i32, port: LogicalPort, full: bool) -> Result<(), SdkError>;
+    fn port_duplex_get(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError>;
+    fn port_phy_control_set(&mut self, unit: i32, port: LogicalPort, ctrl_type: u32, value: u32) -> Result<(), SdkError>;
+    fn port_phy_control_get(&mut self, unit: i32, port: LogicalPort, ctrl_type: u32) -> Result<u32, SdkError>;
     fn port_untagged_priority_set(&mut self, unit: i32, port: LogicalPort, priority: i32) -> Result<(), SdkError>;
     fn port_learn_set(&mut self, unit: i32, port: LogicalPort, flags: u32) -> Result<(), SdkError>;
     fn port_flood_block_set(
@@ -579,6 +615,9 @@ pub trait DataplaneBackend {
         mac: UnicastMac,
         vid: BridgeVid,
     ) -> Result<Option<LogicalPort>, SdkError>;
+    fn l2_addr_delete_by_port(&mut self, unit: i32, port: LogicalPort) -> Result<(), SdkError>;
+    fn l2_addr_delete_by_vlan(&mut self, unit: i32, vid: HwVlan) -> Result<(), SdkError>;
+    fn l2_addr_delete_by_vlan_port(&mut self, unit: i32, vid: HwVlan, port: LogicalPort) -> Result<(), SdkError>;
     fn vlan_translate_add(&mut self, spec: &VlanTranslateSpec) -> Result<(), SdkError>;
     fn vlan_translate_delete(
         &mut self,
@@ -658,7 +697,7 @@ impl<T: DataplaneBackend + ?Sized> SdkStatOps for T {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachedPortLink {
     Down,
-    Up { speed_mbps: u32 },
+    Up { speed_mbps: u32, autoneg: bool, duplex_full: bool },
 }
 
 pub fn update_port_link_cache(
@@ -812,6 +851,17 @@ impl BcmBackend {
             ("bde_irq_mask_set", bde_irq_mask_set as *const () as usize),
             ("bde_hw_unit_get", bde_hw_unit_get as *const () as usize),
             ("bcm_port_pause_set", bcm_port_pause_set as *const () as usize),
+            ("bcm_port_pause_get", bcm_port_pause_get as *const () as usize),
+            ("bcm_port_frame_max_set", bcm_port_frame_max_set as *const () as usize),
+            ("bcm_port_autoneg_set", bcm_port_autoneg_set as *const () as usize),
+            ("bcm_port_autoneg_get", bcm_port_autoneg_get as *const () as usize),
+            ("bcm_port_duplex_set", bcm_port_duplex_set as *const () as usize),
+            ("bcm_port_duplex_get", bcm_port_duplex_get as *const () as usize),
+            ("bcm_port_phy_control_set", bcm_port_phy_control_set as *const () as usize),
+            ("bcm_port_phy_control_get", bcm_port_phy_control_get as *const () as usize),
+            ("bcm_l2_addr_delete_by_port", bcm_l2_addr_delete_by_port as *const () as usize),
+            ("bcm_l2_addr_delete_by_vlan", bcm_l2_addr_delete_by_vlan as *const () as usize),
+            ("bcm_l2_addr_delete_by_vlan_port", bcm_l2_addr_delete_by_vlan_port as *const () as usize),
             ("bcm_port_untagged_priority_set", bcm_port_untagged_priority_set as *const () as usize),
             ("bcm_rx_stop", ffi::bcm_rx_stop as *const () as usize),
             ("bcm_policer_config_t_init", ffi::bcm_policer_config_t_init as *const () as usize),
@@ -1224,6 +1274,42 @@ impl DataplaneBackend for BcmBackend {
         Ok(())
     }
 
+    fn vlan_control_vlan_clear_ingress_if(
+        &mut self,
+        unit: i32,
+        vid: RifVlan,
+    ) -> Result<(), SdkError> {
+        unsafe {
+            let mut ctrl = MaybeUninit::<ffi::bcm_vlan_control_vlan_t>::zeroed();
+            ffi::bcm_vlan_control_vlan_t_init(ctrl.as_mut_ptr());
+            let mut ctrl = ctrl.assume_init();
+            let rv_get = ffi::bcm_vlan_control_vlan_get(unit, vid.as_u16(), &mut ctrl);
+            if rv_get == BCM_E_NOT_FOUND {
+                return Ok(());
+            }
+            if rv_get < 0 {
+                return Err(SdkError::new(
+                    "bcm_vlan_control_vlan_get",
+                    rv_get,
+                    format!("vid={}", vid.as_u16()),
+                ));
+            }
+            ctrl.vrf = 0;
+            ctrl.ingress_if = 0;
+            let mask = ffi::BCM_VLAN_CONTROL_VLAN_VRF_MASK
+                | ffi::BCM_VLAN_CONTROL_VLAN_INGRESS_IF_MASK;
+            let rv = ffi::bcm_vlan_control_vlan_selective_set(unit, vid.as_u16(), mask, &mut ctrl);
+            if rv < 0 && rv != BCM_E_NOT_FOUND {
+                return Err(SdkError::new(
+                    "bcm_vlan_control_vlan_selective_set",
+                    rv,
+                    format!("clear vid={}", vid.as_u16()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn port_stp_set(&mut self, unit: i32, port: LogicalPort, state: i32) -> Result<(), SdkError> {
         let rv = unsafe { ffi::bcm_port_stp_set(unit, port.as_raw(), state) };
         if rv < 0 {
@@ -1243,6 +1329,18 @@ impl DataplaneBackend for BcmBackend {
         }
         Ok(())
     }
+    fn port_frame_max_set(&mut self, unit: i32, port: LogicalPort, size: i32) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_port_frame_max_set(unit, port.as_raw(), size) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_port_frame_max_set",
+                rv,
+                format!("port={} size={}", port, size),
+            ));
+        }
+        Ok(())
+    }
+
     fn port_pause_set(&mut self, unit: i32, port: LogicalPort, pause_tx: bool, pause_rx: bool) -> Result<(), SdkError> {
         let rv = unsafe { bcm_port_pause_set(unit, port.as_raw(), i32::from(pause_tx), i32::from(pause_rx)) };
         if rv < 0 {
@@ -1253,6 +1351,83 @@ impl DataplaneBackend for BcmBackend {
             ));
         }
         Ok(())
+    }
+
+    fn port_pause_get(&mut self, unit: i32, port: LogicalPort) -> Result<(bool, bool), SdkError> {
+        let mut pause_tx: c_int = 0;
+        let mut pause_rx: c_int = 0;
+        let rv = unsafe { bcm_port_pause_get(unit, port.as_raw(), &mut pause_tx, &mut pause_rx) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_pause_get", rv, format!("port={}", port)));
+        }
+        Ok((pause_tx != 0, pause_rx != 0))
+    }
+
+    fn port_autoneg_set(&mut self, unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_port_autoneg_set(unit, port.as_raw(), i32::from(enable)) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_port_autoneg_set",
+                rv,
+                format!("port={} enable={}", port, enable),
+            ));
+        }
+        Ok(())
+    }
+
+    fn port_autoneg_get(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError> {
+        let mut enable: c_int = 0;
+        let rv = unsafe { bcm_port_autoneg_get(unit, port.as_raw(), &mut enable) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_autoneg_get", rv, format!("port={}", port)));
+        }
+        Ok(enable != 0)
+    }
+
+    fn port_duplex_set(&mut self, unit: i32, port: LogicalPort, full: bool) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_port_duplex_set(unit, port.as_raw(), i32::from(full)) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_port_duplex_set",
+                rv,
+                format!("port={} full={}", port, full),
+            ));
+        }
+        Ok(())
+    }
+
+    fn port_duplex_get(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError> {
+        let mut full: c_int = 0;
+        let rv = unsafe { bcm_port_duplex_get(unit, port.as_raw(), &mut full) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_port_duplex_get", rv, format!("port={}", port)));
+        }
+        Ok(full != 0)
+    }
+
+    fn port_phy_control_set(&mut self, unit: i32, port: LogicalPort, ctrl_type: u32, value: u32) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_port_phy_control_set(unit, port.as_raw(), ctrl_type, value) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_port_phy_control_set",
+                rv,
+                format!("port={} type={} val={}", port, ctrl_type, value),
+            ));
+        }
+        Ok(())
+    }
+
+    fn port_phy_control_get(&mut self, unit: i32, port: LogicalPort, ctrl_type: u32) -> Result<u32, SdkError> {
+        let mut val: u32 = 0;
+        let rv = unsafe { bcm_port_phy_control_get(unit, port.as_raw(), ctrl_type, &mut val) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_port_phy_control_get",
+                rv,
+                format!("port={} type={}", port, ctrl_type),
+            ));
+        }
+        Ok(val)
     }
 
     fn port_untagged_priority_set(&mut self, unit: i32, port: LogicalPort, priority: i32) -> Result<(), SdkError> {
@@ -1450,6 +1625,34 @@ impl DataplaneBackend for BcmBackend {
             }
             Ok(LogicalPort::try_new(l2addr.port).ok())
         }
+    }
+
+    fn l2_addr_delete_by_port(&mut self, unit: i32, port: LogicalPort) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_l2_addr_delete_by_port(unit, -1, port.as_raw(), 0) };
+        if rv < 0 && rv != BCM_E_NOT_FOUND {
+            return Err(SdkError::new("bcm_l2_addr_delete_by_port", rv, format!("port={}", port)));
+        }
+        Ok(())
+    }
+
+    fn l2_addr_delete_by_vlan(&mut self, unit: i32, vid: HwVlan) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_l2_addr_delete_by_vlan(unit, vid.as_u16(), 0) };
+        if rv < 0 && rv != BCM_E_NOT_FOUND {
+            return Err(SdkError::new("bcm_l2_addr_delete_by_vlan", rv, format!("vid={}", vid.as_u16())));
+        }
+        Ok(())
+    }
+
+    fn l2_addr_delete_by_vlan_port(&mut self, unit: i32, vid: HwVlan, port: LogicalPort) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_l2_addr_delete_by_vlan_port(unit, vid.as_u16(), -1, port.as_raw(), 0) };
+        if rv < 0 && rv != BCM_E_NOT_FOUND {
+            return Err(SdkError::new(
+                "bcm_l2_addr_delete_by_vlan_port",
+                rv,
+                format!("vid={} port={}", vid.as_u16(), port),
+            ));
+        }
+        Ok(())
     }
 
     fn vlan_translate_add(&mut self, spec: &VlanTranslateSpec) -> Result<(), SdkError> {
@@ -2700,11 +2903,17 @@ impl DataplaneBackend for BcmBackend {
             let mut status: c_int = 0;
             let rv = unsafe { ffi::bcm_port_link_status_get(unit, port.as_raw(), &mut status) };
             if rv >= 0 {
+                let mut an_raw: c_int = 0;
+                let an_rv = unsafe { bcm_port_autoneg_get(unit, port.as_raw(), &mut an_raw) };
+                let autoneg = an_rv >= 0 && an_raw != 0;
+                let mut dup_raw: c_int = 1;
+                let dup_rv = unsafe { bcm_port_duplex_get(unit, port.as_raw(), &mut dup_raw) };
+                let duplex_full = dup_rv < 0 || dup_raw != 0;
                 let next = if status != 0 {
                     let mut speed: c_int = 0;
                     let srv = unsafe { bcm_port_speed_get(unit, port.as_raw(), &mut speed) };
                     let speed_mbps = if srv >= 0 { speed.max(0) as u32 } else { 0 };
-                    CachedPortLink::Up { speed_mbps }
+                    CachedPortLink::Up { speed_mbps, autoneg, duplex_full }
                 } else {
                     CachedPortLink::Down
                 };
@@ -2712,13 +2921,25 @@ impl DataplaneBackend for BcmBackend {
                     continue;
                 }
                 match next {
-                    CachedPortLink::Up { speed_mbps } => {
+                    CachedPortLink::Up { speed_mbps, autoneg, duplex_full } => {
                         let _ = crate::platform::write_knet_link_state(ifname, true);
-                        let _ = crate::platform::set_knet_ethtool_link_settings(ifname, speed_mbps, true);
+                        let _ = crate::platform::set_knet_ethtool_link_settings(
+                            ifname,
+                            speed_mbps,
+                            true,
+                            autoneg,
+                            duplex_full,
+                        );
                     }
                     CachedPortLink::Down => {
                         let _ = crate::platform::write_knet_link_state(ifname, false);
-                        let _ = crate::platform::set_knet_ethtool_link_settings(ifname, 0, false);
+                        let _ = crate::platform::set_knet_ethtool_link_settings(
+                            ifname,
+                            0,
+                            false,
+                            autoneg,
+                            duplex_full,
+                        );
                     }
                 }
             }
@@ -2759,7 +2980,12 @@ pub struct DryRunBackend {
     pub vlan_controls: BTreeMap<RifVlan, (SeededVrf, RifId)>,
     pub port_stp: BTreeMap<LogicalPort, i32>,
     pub port_untagged_vlan: BTreeMap<LogicalPort, PortPvid>,
+    pub port_frame_max: BTreeMap<LogicalPort, i32>,
     pub port_pause: BTreeMap<LogicalPort, (bool, bool)>,
+    pub port_autoneg: BTreeMap<LogicalPort, bool>,
+    pub port_duplex: BTreeMap<LogicalPort, bool>,
+    pub port_phy_controls: BTreeMap<(LogicalPort, u32), u32>,
+    pub mock_phy_unavail: BTreeSet<(LogicalPort, u32)>,
     pub port_untagged_priority: BTreeMap<LogicalPort, i32>,
     pub port_learn: BTreeMap<LogicalPort, u32>,
     pub flood_blocks: BTreeSet<(LogicalPort, LogicalPort, u32)>,
@@ -2936,6 +3162,16 @@ impl DataplaneBackend for DryRunBackend {
         Ok(())
     }
 
+    fn vlan_control_vlan_clear_ingress_if(
+        &mut self,
+        _unit: i32,
+        vid: RifVlan,
+    ) -> Result<(), SdkError> {
+        self.vlan_controls.remove(&vid);
+        self.ops_log.push(format!("vlan_control_vlan_clear_ingress_if(vid={})", vid.as_u16()));
+        Ok(())
+    }
+
     fn port_stp_set(&mut self, _unit: i32, port: LogicalPort, state: i32) -> Result<(), SdkError> {
         self.port_stp.insert(port, state);
         Ok(())
@@ -2945,10 +3181,64 @@ impl DataplaneBackend for DryRunBackend {
         self.port_untagged_vlan.insert(port, pvid);
         Ok(())
     }
+    fn port_frame_max_set(&mut self, _unit: i32, port: LogicalPort, size: i32) -> Result<(), SdkError> {
+        self.port_frame_max.insert(port, size);
+        self.ops_log.push(format!("port_frame_max_set(port={}, size={})", port, size));
+        Ok(())
+    }
+
     fn port_pause_set(&mut self, _unit: i32, port: LogicalPort, pause_tx: bool, pause_rx: bool) -> Result<(), SdkError> {
         self.port_pause.insert(port, (pause_tx, pause_rx));
         self.ops_log.push(format!("port_pause_set(port={}, tx={}, rx={})", port, pause_tx, pause_rx));
         Ok(())
+    }
+
+    fn port_pause_get(&mut self, _unit: i32, port: LogicalPort) -> Result<(bool, bool), SdkError> {
+        Ok(self.port_pause.get(&port).copied().unwrap_or((false, false)))
+    }
+
+    fn port_autoneg_set(&mut self, _unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError> {
+        self.port_autoneg.insert(port, enable);
+        self.ops_log.push(format!("port_autoneg_set(port={}, enable={})", port, enable));
+        Ok(())
+    }
+
+    fn port_autoneg_get(&mut self, _unit: i32, port: LogicalPort) -> Result<bool, SdkError> {
+        Ok(self.port_autoneg.get(&port).copied().unwrap_or(false))
+    }
+
+    fn port_duplex_set(&mut self, _unit: i32, port: LogicalPort, full: bool) -> Result<(), SdkError> {
+        self.port_duplex.insert(port, full);
+        self.ops_log.push(format!("port_duplex_set(port={}, full={})", port, full));
+        Ok(())
+    }
+
+    fn port_duplex_get(&mut self, _unit: i32, port: LogicalPort) -> Result<bool, SdkError> {
+        Ok(self.port_duplex.get(&port).copied().unwrap_or(true))
+    }
+
+    fn port_phy_control_set(&mut self, _unit: i32, port: LogicalPort, ctrl_type: u32, value: u32) -> Result<(), SdkError> {
+        if self.mock_phy_unavail.contains(&(port, ctrl_type)) {
+            return Err(SdkError::new(
+                "bcm_port_phy_control_set",
+                BCM_E_UNAVAIL,
+                format!("port={} type={} unavailable", port, ctrl_type),
+            ));
+        }
+        self.port_phy_controls.insert((port, ctrl_type), value);
+        self.ops_log.push(format!("port_phy_control_set(port={}, type={}, val={})", port, ctrl_type, value));
+        Ok(())
+    }
+
+    fn port_phy_control_get(&mut self, _unit: i32, port: LogicalPort, ctrl_type: u32) -> Result<u32, SdkError> {
+        if self.mock_phy_unavail.contains(&(port, ctrl_type)) {
+            return Err(SdkError::new(
+                "bcm_port_phy_control_get",
+                BCM_E_UNAVAIL,
+                format!("port={} type={} unavailable", port, ctrl_type),
+            ));
+        }
+        Ok(self.port_phy_controls.get(&(port, ctrl_type)).copied().unwrap_or(0))
     }
 
     fn port_untagged_priority_set(&mut self, _unit: i32, port: LogicalPort, priority: i32) -> Result<(), SdkError> {
@@ -3039,6 +3329,28 @@ impl DataplaneBackend for DryRunBackend {
         vid: BridgeVid,
     ) -> Result<Option<LogicalPort>, SdkError> {
         Ok(self.l2_fdb.get(&(vid, mac)).copied())
+    }
+
+    fn l2_addr_delete_by_port(&mut self, _unit: i32, port: LogicalPort) -> Result<(), SdkError> {
+        self.l2_fdb.retain(|_, &mut p| p != port);
+        self.ops_log.push(format!("l2_addr_delete_by_port(port={})", port));
+        Ok(())
+    }
+
+    fn l2_addr_delete_by_vlan(&mut self, _unit: i32, vid: HwVlan) -> Result<(), SdkError> {
+        if let HwVlan::Bridge(bvid) = vid {
+            self.l2_fdb.retain(|&(v, _), _| v != bvid);
+        }
+        self.ops_log.push(format!("l2_addr_delete_by_vlan(vid={})", vid.as_u16()));
+        Ok(())
+    }
+
+    fn l2_addr_delete_by_vlan_port(&mut self, _unit: i32, vid: HwVlan, port: LogicalPort) -> Result<(), SdkError> {
+        if let HwVlan::Bridge(bvid) = vid {
+            self.l2_fdb.retain(|&(v, _), &mut p| !(v == bvid && p == port));
+        }
+        self.ops_log.push(format!("l2_addr_delete_by_vlan_port(vid={}, port={})", vid.as_u16(), port));
+        Ok(())
     }
 
     fn vlan_translate_add(&mut self, spec: &VlanTranslateSpec) -> Result<(), SdkError> {
@@ -3391,7 +3703,7 @@ mod tests {
     #[test]
     fn verify_all_sdk_symbols_linked() {
         let syms = BcmBackend::symbol_table();
-        assert_eq!(syms.len(), 86);
+        assert_eq!(syms.len(), 97);
         for (name, addr) in syms {
             assert_ne!(addr, 0, "SDK symbol {} resolved to 0", name);
         }
@@ -3529,10 +3841,11 @@ mod tests {
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Down));
         assert!(!update_port_link_cache(&mut cache, p, CachedPortLink::Down));
 
-        assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 10_000 }));
-        assert!(!update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 10_000 }));
+        assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 10_000, autoneg: false, duplex_full: true }));
+        assert!(!update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 10_000, autoneg: false, duplex_full: true }));
 
-        assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000 }));
+        assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000, autoneg: false, duplex_full: true }));
+        assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000, autoneg: true, duplex_full: true }));
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Down));
     }
 

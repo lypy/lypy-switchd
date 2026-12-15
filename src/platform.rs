@@ -407,14 +407,19 @@ pub fn write_knet_link_state_to(path: &Path, ifname: &str, link_up: bool) -> std
     fs::write(path, format!("{}={}\n", ifname, state))
 }
 
-pub fn build_ethtool_link_settings(speed_mbps: u32, link_up: bool) -> EthtoolLinkSettings {
+pub fn build_ethtool_link_settings(
+    speed_mbps: u32,
+    link_up: bool,
+    autoneg: bool,
+    duplex_full: bool,
+) -> EthtoolLinkSettings {
     EthtoolLinkSettings {
         cmd: ETHTOOL_SLINKSETTINGS,
         speed: if link_up { speed_mbps } else { 0 },
-        duplex: if link_up { 1 } else { 0xff },
+        duplex: if link_up { if duplex_full { 1 } else { 0 } } else { 0xff },
         port: PORT_FIBRE,
         phy_address: 0,
-        autoneg: 0,
+        autoneg: u8::from(autoneg),
         mdio_support: 0,
         eth_tp_mdix: 0,
         eth_tp_mdix_ctrl: 0,
@@ -441,11 +446,13 @@ pub fn set_knet_ethtool_link_settings(
     ifname: &str,
     speed_mbps: u32,
     link_up: bool,
+    autoneg: bool,
+    duplex_full: bool,
 ) -> Result<(), String> {
     if ifname.is_empty() || ifname.len() >= 16 || ifname.as_bytes().contains(&0) {
         return Err(format!("invalid interface name: {:?}", ifname));
     }
-    let mut settings = build_ethtool_link_settings(speed_mbps, link_up);
+    let mut settings = build_ethtool_link_settings(speed_mbps, link_up, autoneg, duplex_full);
     let mut ifr = IfReq {
         ifr_name: [0u8; 16],
         ifr_data: (&mut settings as *mut EthtoolLinkSettings).cast::<c_void>(),
@@ -483,11 +490,13 @@ pub fn set_knet_ethtool_link_settings(
     ifname: &str,
     speed_mbps: u32,
     link_up: bool,
+    autoneg: bool,
+    duplex_full: bool,
 ) -> Result<(), String> {
     if ifname.is_empty() || ifname.len() >= 16 || ifname.as_bytes().contains(&0) {
         return Err(format!("invalid interface name: {:?}", ifname));
     }
-    let _settings = build_ethtool_link_settings(speed_mbps, link_up);
+    let _settings = build_ethtool_link_settings(speed_mbps, link_up, autoneg, duplex_full);
     Ok(())
 }
 
@@ -922,26 +931,32 @@ mod tests {
     fn ethtool_link_settings_layout_and_builder() {
         assert_eq!(std::mem::size_of::<EthtoolLinkSettings>(), 84);
 
-        let up = build_ethtool_link_settings(100_000, true);
+        let up = build_ethtool_link_settings(100_000, true, false, true);
         assert_eq!(up.cmd, 0x0000_004d);
         assert_eq!(up.speed, 100_000);
         assert_eq!(up.duplex, 1);
+        assert_eq!(up.autoneg, 0);
         assert_eq!(up.port, 3);
         assert_eq!(up.link_mode_masks_nwords, 3);
         assert_eq!(up.reserved, [0; 7]);
         assert_eq!(up.link_mode_masks, [0; 9]);
 
-        let down = build_ethtool_link_settings(100_000, false);
+        let up_an_half = build_ethtool_link_settings(10_000, true, true, false);
+        assert_eq!(up_an_half.speed, 10_000);
+        assert_eq!(up_an_half.duplex, 0);
+        assert_eq!(up_an_half.autoneg, 1);
+
+        let down = build_ethtool_link_settings(100_000, false, false, true);
         assert_eq!(down.cmd, 0x0000_004d);
         assert_eq!(down.speed, 0);
         assert_eq!(down.duplex, 0xff);
         assert_eq!(down.port, 3);
         assert_eq!(down.link_mode_masks_nwords, 3);
 
-        assert!(set_knet_ethtool_link_settings("0123456789abcdef", 100_000, true).is_err());
-        assert!(set_knet_ethtool_link_settings("", 100_000, true).is_err());
+        assert!(set_knet_ethtool_link_settings("0123456789abcdef", 100_000, true, false, true).is_err());
+        assert!(set_knet_ethtool_link_settings("", 100_000, true, false, true).is_err());
         #[cfg(not(target_os = "linux"))]
-        assert!(set_knet_ethtool_link_settings("swp32", 100_000, true).is_ok());
+        assert!(set_knet_ethtool_link_settings("swp32", 100_000, true, false, true).is_ok());
     }
 
     #[test]

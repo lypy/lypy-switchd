@@ -42,6 +42,7 @@ pub struct RefConfig {
     pub porttab: Vec<PortEntry>,
     pub datapath_cmds: Vec<DatapathCmd>,
     pub generated_bcm_text: Option<String>,
+    pub port_attrs: BTreeMap<String, PortLinkAttrs>,
 }
 
 impl RefConfig {
@@ -56,16 +57,17 @@ impl RefConfig {
         let devlink_path = ref_dir.join("etc/devlink.conf");
         let intf_path = ref_dir.join("etc/network/interfaces");
 
+        let intf_cfg = if intf_path.exists() {
+            parse_interfaces_file(&intf_path)?
+        } else {
+            InterfacesPortConfig::default()
+        };
+
         let (bcm_params, porttab, generated_bcm_text) = if devlink_path.exists() {
             let devlink_text = fs::read_to_string(&devlink_path)
                 .map_err(|e| format!("read {}: {}", devlink_path.display(), e))?;
             let splits = parse_devlink_conf(&devlink_text)?;
-            let intf = if intf_path.exists() {
-                parse_interfaces_file(&intf_path)?
-            } else {
-                InterfacesPortConfig::default()
-            };
-            let devlink = DevlinkConfig::from_parts(splits, intf);
+            let devlink = DevlinkConfig::from_parts(splits, intf_cfg.clone());
             let board = detect_board_from_config_bcm(&bcm_text);
             let (generated, porttab) = board.render_bcm_config_and_porttab(&bcm_text, &devlink)?;
             let bcm_params = parse_config_bcm(&generated);
@@ -82,6 +84,15 @@ impl RefConfig {
             (bcm_params, porttab, None)
         };
 
+        let mut port_attrs = BTreeMap::new();
+        for p in &porttab {
+            if let Some((cage, sub)) = parse_port_cage_and_subport(&p.linux_intf)
+                && let Some(attrs) = intf_cfg.port_attrs.get(&(cage, sub))
+            {
+                port_attrs.insert(p.linux_intf.clone(), attrs.clone());
+            }
+        }
+
         let datapath_cmds = if datapath_path.exists() {
             let datapath_text = fs::read_to_string(&datapath_path)
                 .map_err(|e| format!("read {}: {}", datapath_path.display(), e))?;
@@ -95,6 +106,7 @@ impl RefConfig {
             porttab,
             datapath_cmds,
             generated_bcm_text,
+            port_attrs,
         })
     }
 
@@ -122,12 +134,59 @@ impl std::fmt::Display for CageSplit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortFec {
+    Off,
+    BaseR,
+    Rs,
+    Auto,
+}
+
+impl PortFec {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "baser" | "base-r" | "cl74" => Ok(Self::BaseR),
+            "rs" | "cl91" | "cl108" => Ok(Self::Rs),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!("invalid link-fec '{}' (expected off|baser|rs|auto)", other)),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::BaseR => "baser",
+            Self::Rs => "rs",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub const fn ethtool_str(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::BaseR => "BaseR",
+            Self::Rs => "RS",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubportConfig {
+    pub autoneg: bool,
+    pub duplex_full: bool,
+    pub fec: Option<PortFec>,
+    pub pause: Option<(bool, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CageConfig {
     pub cage: u8,
     pub split: CageSplit,
     pub speed_gbps: u32,
     pub autoneg: bool,
     pub duplex_full: bool,
+    pub subports: Vec<SubportConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +201,8 @@ pub struct PortLinkAttrs {
     pub speed_mbps: Option<u32>,
     pub autoneg: Option<bool>,
     pub duplex_full: Option<bool>,
+    pub fec: Option<PortFec>,
+    pub pause: Option<(bool, bool)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -491,6 +552,26 @@ fn parse_interfaces_recursive(
                     out.port_attrs.entry(key).or_default().duplex_full = Some(full);
                 }
             }
+            "link-fec" => {
+                if let Some(key) = current_physical_port {
+                    if tokens.len() < 2 {
+                        return Err(format!("interfaces: link-fec missing value on cage {}", key.0));
+                    }
+                    let fec = PortFec::parse_str(tokens[1])
+                        .map_err(|e| format!("interfaces: {}", e))?;
+                    out.port_attrs.entry(key).or_default().fec = Some(fec);
+                }
+            }
+            "link-pause" => {
+                if let Some(key) = current_physical_port {
+                    if tokens.len() < 2 {
+                        return Err(format!("interfaces: link-pause missing value on cage {}", key.0));
+                    }
+                    let pause = parse_link_pause_tokens(&tokens[1..])
+                        .map_err(|e| format!("interfaces: {}", e))?;
+                    out.port_attrs.entry(key).or_default().pause = Some(pause);
+                }
+            }
             "bridge-ports" => {
                 for tok in &tokens[1..] {
                     if let Some(r) = parse_intf_port_token(tok) {
@@ -503,6 +584,58 @@ fn parse_interfaces_recursive(
     }
 
     Ok(())
+}
+
+fn parse_bool_word(tok: &str) -> Result<bool, String> {
+    match tok.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        other => Err(format!("invalid boolean '{}'", other)),
+    }
+}
+
+fn parse_link_pause_tokens(args: &[&str]) -> Result<(bool, bool), String> {
+    if args.is_empty() {
+        return Err("link-pause missing value".to_string());
+    }
+    if args.len() == 1 {
+        return match args[0].to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" | "1" => Ok((true, true)),
+            "off" | "false" | "no" | "0" => Ok((false, false)),
+            "tx" => Ok((true, false)),
+            "rx" => Ok((false, true)),
+            other => Err(format!("invalid link-pause '{}' (expected on|off|tx|rx)", other)),
+        };
+    }
+    let mut tx = false;
+    let mut rx = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_ascii_lowercase().as_str() {
+            "tx" => {
+                if i + 1 < args.len() && parse_bool_word(args[i + 1]).is_ok() {
+                    tx = parse_bool_word(args[i + 1])?;
+                    i += 2;
+                } else {
+                    tx = true;
+                    i += 1;
+                }
+            }
+            "rx" => {
+                if i + 1 < args.len() && parse_bool_word(args[i + 1]).is_ok() {
+                    rx = parse_bool_word(args[i + 1])?;
+                    i += 2;
+                } else {
+                    rx = true;
+                    i += 1;
+                }
+            }
+            other => {
+                return Err(format!("invalid link-pause token '{}'", other));
+            }
+        }
+    }
+    Ok((tx, rx))
 }
 
 pub fn parse_interfaces_text_with_base(text: &str, base_dir: &Path) -> Result<InterfacesPortConfig, String> {
@@ -571,11 +704,11 @@ pub fn resolve_cage_configs(
         };
 
         let mut explicit_speeds = BTreeSet::new();
-        let mut autoneg: Option<bool> = None;
-        let mut duplex_full: Option<bool> = None;
+        let mut subports = Vec::with_capacity(sub_count as usize);
 
         for sub in 0..sub_count {
-            if let Some(attrs) = intf.port_attrs.get(&(cage, sub)) {
+            let attrs = intf.port_attrs.get(&(cage, sub));
+            if let Some(attrs) = attrs {
                 if let Some(mbps) = attrs.speed_mbps {
                     if mbps == 0 || mbps % 1000 != 0 {
                         return Err(format!(
@@ -597,13 +730,13 @@ pub fn resolve_cage_configs(
                     }
                     explicit_speeds.insert(gbps);
                 }
-                if autoneg.is_none() {
-                    autoneg = attrs.autoneg;
-                }
-                if duplex_full.is_none() {
-                    duplex_full = attrs.duplex_full;
-                }
             }
+            subports.push(SubportConfig {
+                autoneg: attrs.and_then(|a| a.autoneg).unwrap_or(false),
+                duplex_full: attrs.and_then(|a| a.duplex_full).unwrap_or(true),
+                fec: attrs.and_then(|a| a.fec),
+                pause: attrs.and_then(|a| a.pause),
+            });
         }
 
         if explicit_speeds.len() > 1 {
@@ -619,12 +752,15 @@ pub fn resolve_cage_configs(
             CageSplit::Split4x => 10,
         });
 
+        let autoneg = subports.first().map(|s| s.autoneg).unwrap_or(false);
+        let duplex_full = subports.first().map(|s| s.duplex_full).unwrap_or(true);
         out.push(CageConfig {
             cage,
             split,
             speed_gbps,
-            autoneg: autoneg.unwrap_or(false),
-            duplex_full: duplex_full.unwrap_or(true),
+            autoneg,
+            duplex_full,
+            subports,
         });
     }
 
@@ -1217,6 +1353,68 @@ portmap_130=125:100
         assert_eq!(cfg.porttab.len(), 36);
         assert!(cfg.porttab.iter().any(|p| p.linux_intf == "swp1s0" && p.logical_port.as_raw() == 68));
         assert!(cfg.porttab.iter().any(|p| p.linux_intf == "swp1s1" && p.logical_port.as_raw() == 69));
+    }
+
+    #[test]
+    fn preserves_per_subport_autoneg_duplex_fec_and_pause() {
+        let tmp = std::env::temp_dir().join(format!("lypy-subport-attrs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("etc/lypy-switchd")).unwrap();
+        fs::create_dir_all(tmp.join("etc/network")).unwrap();
+
+        fs::write(tmp.join("etc/devlink.conf"), "port split swp30 count 4
+").unwrap();
+        fs::write(
+            tmp.join("etc/network/interfaces"),
+            "auto swp30s0 swp30s1 swp30s2 swp32
+iface swp30s0 inet manual
+    link-autoneg on
+    link-duplex half
+    link-fec baser
+    link-pause tx
+
+iface swp30s1 inet manual
+    link-autoneg off
+    link-duplex full
+    link-fec rs
+    link-pause rx
+
+iface swp30s2 inet manual
+    link-pause on
+
+iface swp32 inet manual
+    link-fec auto
+    link-pause tx off rx on
+",
+        )
+        .unwrap();
+        fs::write(tmp.join("etc/lypy-switchd/config.bcm"), "l3_alpm_enable=2
+").unwrap();
+
+        let cfg = RefConfig::load_from_dir(&tmp).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Verify per-subport BCM params for swp30s0 (lp=122) vs swp30s1 (lp=123)
+        assert_eq!(cfg.bcm_params.get("port_init_autoneg_122").map(String::as_str), Some("1"));
+        assert_eq!(cfg.bcm_params.get("port_init_duplex_122").map(String::as_str), Some("0"));
+        assert_eq!(cfg.bcm_params.get("port_init_autoneg_123").map(String::as_str), Some("0"));
+        assert_eq!(cfg.bcm_params.get("port_init_duplex_123").map(String::as_str), Some("1"));
+
+        // Verify RefConfig::port_attrs preserves per-subport fec and pause
+        let s0 = cfg.port_attrs.get("swp30s0").unwrap();
+        assert_eq!(s0.fec, Some(PortFec::BaseR));
+        assert_eq!(s0.pause, Some((true, false)));
+
+        let s1 = cfg.port_attrs.get("swp30s1").unwrap();
+        assert_eq!(s1.fec, Some(PortFec::Rs));
+        assert_eq!(s1.pause, Some((false, true)));
+
+        let s2 = cfg.port_attrs.get("swp30s2").unwrap();
+        assert_eq!(s2.pause, Some((true, true)));
+
+        let s32 = cfg.port_attrs.get("swp32").unwrap();
+        assert_eq!(s32.fec, Some(PortFec::Auto));
+        assert_eq!(s32.pause, Some((false, true)));
     }
 
 }
