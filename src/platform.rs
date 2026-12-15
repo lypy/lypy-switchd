@@ -2,22 +2,10 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::raw::c_void;
 use std::os::raw::{c_int, c_ulong};
-use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Mutex;
 
-pub const PCA9555_BASES: [u16; 5] = [100, 116, 132, 148, 164];
-pub const QSFP_CPLD_BUS_ADDRS: [&str; 2] = ["14-0038", "14-0039"];
-pub const HWMON_CY8C_BUS_ADDR: &str = "0-004e";
-pub const WATCHDOG_CPLD_BUS_ADDR: &str = "17-003f";
-pub const WATCHDOG_CPLD_I2C_DEV: &str = "/dev/i2c-17";
-pub const WATCHDOG_CPLD_I2C_ADDR: u16 = 0x3f;
-pub const QSFP_POWER_I2C_ADDR: &str = "20-0023";
-pub const QSFP_POWER_PIN_OFFSET: u16 = 5;
-
-const I2C_SLAVE_FORCE: c_ulong = 0x0706;
-const I2C_SMBUS: c_ulong = 0x0720;
-const I2C_SMBUS_WRITE: u8 = 0;
-const I2C_SMBUS_BYTE_DATA: u32 = 2;
+use crate::boards::{ALL_BOARDS, ChassisHwState, SwitchBoard, detect_board_from_sysfs_at};
 
 const ETHTOOL_SLINKSETTINGS: u32 = 0x0000_004d;
 const PORT_FIBRE: u8 = 3;
@@ -28,90 +16,61 @@ const SOCK_DGRAM: c_int = 2;
 #[cfg(target_os = "linux")]
 const SIOCETHTOOL: c_ulong = 0x8946;
 
-#[repr(C)]
-struct I2cSmbusIoctlData {
-    read_write: u8,
-    command: u8,
-    size: u32,
-    data: *mut [u8; 34],
-}
-
-unsafe extern "C" {
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-}
-
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
 }
-pub const QSFP_EEPROM_BUS_START: u16 = 22;
-pub const QSFP_EEPROM_BUS_END: u16 = 53;
 
 pub const DEFAULT_FALLBACK_BASE_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x01, 0xda];
-pub const ONIE_EEPROM_PATH: &str = "/sys/bus/i2c/devices/20-0054/eeprom";
+pub const RUNTIME_ONIE_EEPROM_PATH: &str = "/run/lypy-switchd/i2c/onie-eeprom";
+pub const RUNTIME_QSFP_I2C_DIR: &str = "/run/lypy-switchd/i2c";
 pub const ENP0S20_ADDR_PATH: &str = "/sys/class/net/enp0s20/address";
 pub const ETH0_ADDR_PATH: &str = "/sys/class/net/eth0/address";
 pub const KNET_LINK_PROC_PATH: &str = "/proc/bcm/knet/link";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoardCageWiring {
-    pub cage: u8,
-    pub phys_lane_base: u16,
-    pub lp_base: u16,
-    pub rx_pol_4b: u16,
-    pub tx_pol_4b: u16,
-    pub rx_lane_map: u16,
-    pub tx_lane_map: u16,
-    pub serdes_if_type: u8,
-}
-
-pub const QCT_T7032_IX1_CAGES: [BoardCageWiring; 32] = [
-    BoardCageWiring { cage: 1, phys_lane_base: 65, lp_base: 68, rx_pol_4b: 0x000b, tx_pol_4b: 0x000a, rx_lane_map: 0x1230, tx_lane_map: 0x3012, serdes_if_type: 13 },
-    BoardCageWiring { cage: 2, phys_lane_base: 69, lp_base: 72, rx_pol_4b: 0x000f, tx_pol_4b: 0x0002, rx_lane_map: 0x2310, tx_lane_map: 0x3120, serdes_if_type: 13 },
-    BoardCageWiring { cage: 3, phys_lane_base: 73, lp_base: 76, rx_pol_4b: 0x000e, tx_pol_4b: 0x0002, rx_lane_map: 0x2310, tx_lane_map: 0x0213, serdes_if_type: 13 },
-    BoardCageWiring { cage: 4, phys_lane_base: 77, lp_base: 80, rx_pol_4b: 0x0005, tx_pol_4b: 0x0000, rx_lane_map: 0x2130, tx_lane_map: 0x3210, serdes_if_type: 13 },
-    BoardCageWiring { cage: 5, phys_lane_base: 45, lp_base: 46, rx_pol_4b: 0x0004, tx_pol_4b: 0x0002, rx_lane_map: 0x0231, tx_lane_map: 0x1032, serdes_if_type: 13 },
-    BoardCageWiring { cage: 6, phys_lane_base: 41, lp_base: 42, rx_pol_4b: 0x0004, tx_pol_4b: 0x0002, rx_lane_map: 0x0312, tx_lane_map: 0x3210, serdes_if_type: 13 },
-    BoardCageWiring { cage: 7, phys_lane_base: 53, lp_base: 54, rx_pol_4b: 0x0009, tx_pol_4b: 0x000d, rx_lane_map: 0x0123, tx_lane_map: 0x3120, serdes_if_type: 13 },
-    BoardCageWiring { cage: 8, phys_lane_base: 49, lp_base: 50, rx_pol_4b: 0x000a, tx_pol_4b: 0x000d, rx_lane_map: 0x3012, tx_lane_map: 0x2103, serdes_if_type: 13 },
-    BoardCageWiring { cage: 9, phys_lane_base: 61, lp_base: 62, rx_pol_4b: 0x000a, tx_pol_4b: 0x000e, rx_lane_map: 0x1230, tx_lane_map: 0x0123, serdes_if_type: 13 },
-    BoardCageWiring { cage: 10, phys_lane_base: 57, lp_base: 58, rx_pol_4b: 0x0006, tx_pol_4b: 0x0000, rx_lane_map: 0x2310, tx_lane_map: 0x0123, serdes_if_type: 13 },
-    BoardCageWiring { cage: 11, phys_lane_base: 37, lp_base: 38, rx_pol_4b: 0x0006, tx_pol_4b: 0x0005, rx_lane_map: 0x2103, tx_lane_map: 0x3120, serdes_if_type: 13 },
-    BoardCageWiring { cage: 12, phys_lane_base: 33, lp_base: 34, rx_pol_4b: 0x000a, tx_pol_4b: 0x000f, rx_lane_map: 0x3021, tx_lane_map: 0x3210, serdes_if_type: 13 },
-    BoardCageWiring { cage: 13, phys_lane_base: 81, lp_base: 84, rx_pol_4b: 0x000a, tx_pol_4b: 0x0000, rx_lane_map: 0x3210, tx_lane_map: 0x1230, serdes_if_type: 13 },
-    BoardCageWiring { cage: 14, phys_lane_base: 85, lp_base: 88, rx_pol_4b: 0x0005, tx_pol_4b: 0x0003, rx_lane_map: 0x0213, tx_lane_map: 0x1320, serdes_if_type: 13 },
-    BoardCageWiring { cage: 15, phys_lane_base: 89, lp_base: 92, rx_pol_4b: 0x000e, tx_pol_4b: 0x000c, rx_lane_map: 0x2310, tx_lane_map: 0x2310, serdes_if_type: 13 },
-    BoardCageWiring { cage: 16, phys_lane_base: 93, lp_base: 96, rx_pol_4b: 0x0000, tx_pol_4b: 0x0006, rx_lane_map: 0x0321, tx_lane_map: 0x2130, serdes_if_type: 13 },
-    BoardCageWiring { cage: 17, phys_lane_base: 97, lp_base: 102, rx_pol_4b: 0x0004, tx_pol_4b: 0x000a, rx_lane_map: 0x1302, tx_lane_map: 0x0123, serdes_if_type: 13 },
-    BoardCageWiring { cage: 18, phys_lane_base: 101, lp_base: 106, rx_pol_4b: 0x0000, tx_pol_4b: 0x0008, rx_lane_map: 0x3210, tx_lane_map: 0x2130, serdes_if_type: 13 },
-    BoardCageWiring { cage: 19, phys_lane_base: 105, lp_base: 110, rx_pol_4b: 0x000d, tx_pol_4b: 0x0002, rx_lane_map: 0x1302, tx_lane_map: 0x1302, serdes_if_type: 13 },
-    BoardCageWiring { cage: 20, phys_lane_base: 109, lp_base: 114, rx_pol_4b: 0x0008, tx_pol_4b: 0x0000, rx_lane_map: 0x1230, tx_lane_map: 0x1320, serdes_if_type: 13 },
-    BoardCageWiring { cage: 21, phys_lane_base: 29, lp_base: 29, rx_pol_4b: 0x000f, tx_pol_4b: 0x0002, rx_lane_map: 0x1032, tx_lane_map: 0x3120, serdes_if_type: 13 },
-    BoardCageWiring { cage: 22, phys_lane_base: 25, lp_base: 25, rx_pol_4b: 0x0005, tx_pol_4b: 0x0003, rx_lane_map: 0x0123, tx_lane_map: 0x3012, serdes_if_type: 13 },
-    BoardCageWiring { cage: 23, phys_lane_base: 5, lp_base: 5, rx_pol_4b: 0x000c, tx_pol_4b: 0x0005, rx_lane_map: 0x3120, tx_lane_map: 0x0213, serdes_if_type: 13 },
-    BoardCageWiring { cage: 24, phys_lane_base: 1, lp_base: 1, rx_pol_4b: 0x000a, tx_pol_4b: 0x0007, rx_lane_map: 0x3120, tx_lane_map: 0x1230, serdes_if_type: 13 },
-    BoardCageWiring { cage: 25, phys_lane_base: 13, lp_base: 13, rx_pol_4b: 0x000f, tx_pol_4b: 0x0005, rx_lane_map: 0x2103, tx_lane_map: 0x3201, serdes_if_type: 13 },
-    BoardCageWiring { cage: 26, phys_lane_base: 9, lp_base: 9, rx_pol_4b: 0x000b, tx_pol_4b: 0x0006, rx_lane_map: 0x2013, tx_lane_map: 0x3120, serdes_if_type: 13 },
-    BoardCageWiring { cage: 27, phys_lane_base: 21, lp_base: 21, rx_pol_4b: 0x0003, tx_pol_4b: 0x0002, rx_lane_map: 0x2103, tx_lane_map: 0x3120, serdes_if_type: 13 },
-    BoardCageWiring { cage: 28, phys_lane_base: 17, lp_base: 17, rx_pol_4b: 0x0007, tx_pol_4b: 0x0000, rx_lane_map: 0x1032, tx_lane_map: 0x1302, serdes_if_type: 13 },
-    BoardCageWiring { cage: 29, phys_lane_base: 113, lp_base: 118, rx_pol_4b: 0x000c, tx_pol_4b: 0x0000, rx_lane_map: 0x3120, tx_lane_map: 0x3120, serdes_if_type: 13 },
-    BoardCageWiring { cage: 30, phys_lane_base: 117, lp_base: 122, rx_pol_4b: 0x000a, tx_pol_4b: 0x000f, rx_lane_map: 0x0321, tx_lane_map: 0x1032, serdes_if_type: 16 },
-    BoardCageWiring { cage: 31, phys_lane_base: 121, lp_base: 126, rx_pol_4b: 0x000f, tx_pol_4b: 0x0000, rx_lane_map: 0x0321, tx_lane_map: 0x3210, serdes_if_type: 16 },
-    BoardCageWiring { cage: 32, phys_lane_base: 125, lp_base: 130, rx_pol_4b: 0x000a, tx_pol_4b: 0x0003, rx_lane_map: 0x0321, tx_lane_map: 0x3021, serdes_if_type: 16 },
-];
-
-pub fn qct_t7032_ix1_cage(cage: u8) -> Option<&'static BoardCageWiring> {
-    QCT_T7032_IX1_CAGES.iter().find(|c| c.cage == cage)
-}
-
-pub fn qct_t7032_ix1_cage_by_phys_lane(phys_lane: u16) -> Option<(&'static BoardCageWiring, u8)> {
-    for c in &QCT_T7032_IX1_CAGES {
-        if phys_lane >= c.phys_lane_base && phys_lane < c.phys_lane_base + 4 {
-            return Some((c, (phys_lane - c.phys_lane_base) as u8));
+pub(crate) fn deassert_qsfp_cplds(sysfs_root: &Path, cpld_addrs: &[&str]) -> usize {
+    let mut qsfp_cplds_deasserted = 0usize;
+    for addr in cpld_addrs {
+        let dev_dir = sysfs_root.join(format!("bus/i2c/devices/{}", addr));
+        if dev_dir.exists() {
+            let mut search_dirs = vec![dev_dir.clone()];
+            let sub = dev_dir.join("cpld-qsfp28");
+            if sub.is_dir() {
+                search_dirs.push(sub);
+            }
+            let mut i = 0;
+            while i < search_dirs.len() {
+                if let Ok(entries) = fs::read_dir(&search_dirs[i]) {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name();
+                        let s = name.to_string_lossy();
+                        if s.starts_with("port-") && ent.path().is_dir() {
+                            search_dirs.push(ent.path());
+                        }
+                    }
+                }
+                i += 1;
+            }
+            for d in &search_dirs {
+                for attr in ["qsfp_reset", "reset"] {
+                    let p = d.join(attr);
+                    if p.exists() {
+                        let _ = fs::write(&p, b"1\n");
+                    }
+                }
+                for attr in ["qsfp_lpmode", "lpmode", "lp_mode"] {
+                    let p = d.join(attr);
+                    if p.exists() {
+                        let _ = fs::write(&p, b"0\n");
+                    }
+                }
+            }
+            qsfp_cplds_deasserted += 1;
         }
     }
-    None
+    qsfp_cplds_deasserted
 }
 
 fn sd_notify_ready_to(sock_path: &str) {
@@ -249,7 +208,7 @@ pub struct EthtoolLinkSettings {
     pub link_mode_masks: [u32; 9],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformStatus {
     pub gpio_chips_found: usize,
     pub qsfp_power_asserted: bool,
@@ -312,30 +271,75 @@ pub fn parse_onie_tlv_base_mac(bytes: &[u8]) -> Option<[u8; 6]> {
     None
 }
 
-pub fn discover_base_mac(override_mac: Option<[u8; 6]>) -> [u8; 6] {
+pub fn discover_base_mac_from_sysfs_with_runtime(
+    sysfs_root: &Path,
+    runtime_onie_path: Option<&Path>,
+    override_mac: Option<[u8; 6]>,
+) -> [u8; 6] {
     if let Some(mac) = override_mac {
         return mac;
     }
-    if let Ok(bytes) = fs::read(ONIE_EEPROM_PATH) {
-        if let Some(mac) = parse_onie_tlv_base_mac(&bytes) {
-            return mac;
+    if let Some(rt_path) = runtime_onie_path {
+        if rt_path.exists() {
+            if let Ok(bytes) = fs::read(rt_path) {
+                if let Some(mac) = parse_onie_tlv_base_mac(&bytes) {
+                    return mac;
+                }
+            }
         }
     }
-    for net_path in [ENP0S20_ADDR_PATH, ETH0_ADDR_PATH] {
+    let detected = detect_board_from_sysfs_at(sysfs_root);
+    let mut eeprom_paths = Vec::new();
+    for board in std::iter::once(detected).chain(
+        ALL_BOARDS
+            .iter()
+            .copied()
+            .filter(|b| b.id() != detected.id()),
+    ) {
+        for raw_path in board.onie_eeprom_paths() {
+            let rel = raw_path.strip_prefix("/sys/").unwrap_or(raw_path);
+            let eeprom_path = sysfs_root.join(rel);
+            if let Ok(bytes) = fs::read(&eeprom_path) {
+                if let Some(mac) = parse_onie_tlv_base_mac(&bytes) {
+                    return mac;
+                }
+            }
+            eeprom_paths.push(eeprom_path);
+        }
+    }
+    let net_paths = [
+        sysfs_root.join("class/net/enp0s20/address"),
+        sysfs_root.join("class/net/eth0/address"),
+    ];
+    for net_path in &net_paths {
         if let Ok(s) = fs::read_to_string(net_path) {
             if let Some(mac) = parse_mac_str(&s) {
                 return mac;
             }
         }
     }
+    let eeprom_list: Vec<String> = eeprom_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     eprintln!(
-        "WARN: could not discover base MAC from {}, {}, or {}; using fallback {}",
-        ONIE_EEPROM_PATH,
-        ENP0S20_ADDR_PATH,
-        ETH0_ADDR_PATH,
+        "WARN: could not discover base MAC from [{}], {}, or {}; using fallback {}",
+        eeprom_list.join(", "),
+        net_paths[0].display(),
+        net_paths[1].display(),
         format_mac(&DEFAULT_FALLBACK_BASE_MAC)
     );
     DEFAULT_FALLBACK_BASE_MAC
+}
+
+pub fn discover_base_mac_from_sysfs(sysfs_root: &Path, override_mac: Option<[u8; 6]>) -> [u8; 6] {
+    let runtime_onie = (sysfs_root == Path::new("/sys"))
+        .then_some(Path::new(RUNTIME_ONIE_EEPROM_PATH));
+    discover_base_mac_from_sysfs_with_runtime(sysfs_root, runtime_onie, override_mac)
+}
+
+pub fn discover_base_mac(override_mac: Option<[u8; 6]>) -> [u8; 6] {
+    discover_base_mac_from_sysfs(Path::new("/sys"), override_mac)
 }
 
 pub fn parse_port_cage_and_subport(ifname: &str) -> Option<(u8, u8)> {
@@ -488,7 +492,7 @@ pub fn set_knet_ethtool_link_settings(
 }
 
 pub fn compute_fan_pwm_pct(max_temp_mc: i32) -> u8 {
-    // Thermal curve for Quanta IX1 Tomahawk:
+    // Direct-attached PWM thermal fan curve:
     // <= 35 C -> 35% PWM, 35..=70 C linear ramp 35%..100%, >= 70 C -> 100%
     let temp_c = max_temp_mc / 1000;
     if temp_c <= 35 {
@@ -598,7 +602,8 @@ pub fn parse_sff8436_eeprom(cage: u8, bytes: &[u8]) -> Option<QsfpEepromSummary>
 }
 
 pub struct PlatformManager {
-    sysfs_root: PathBuf,
+    state: Mutex<ChassisHwState>,
+    board: &'static dyn SwitchBoard,
 }
 
 pub struct ArmedWatchdog<'a> {
@@ -608,7 +613,8 @@ pub struct ArmedWatchdog<'a> {
 
 impl<'a> ArmedWatchdog<'a> {
     pub fn kick(&self) -> Result<bool, String> {
-        self.platform.kick_watchdog()
+        self.platform.poll_hw()?;
+        Ok(self.platform.status().watchdog_kicked)
     }
 
     pub fn disarm(mut self) -> Result<(), String> {
@@ -625,7 +631,7 @@ impl Drop for ArmedWatchdog<'_> {
         if self.armed {
             self.armed = false;
             if let Err(e) = self.platform.disarm_watchdog() {
-                eprintln!("WARN: failed to disarm CPLD watchdog on drop: {}", e);
+                eprintln!("WARN: failed to disarm chassis watchdog on drop: {}", e);
             }
         }
     }
@@ -633,9 +639,34 @@ impl Drop for ArmedWatchdog<'_> {
 
 impl PlatformManager {
     pub fn new(sysfs_root: impl AsRef<Path>) -> Self {
+        let root = sysfs_root.as_ref();
+        let board = detect_board_from_sysfs_at(root);
         Self {
-            sysfs_root: sysfs_root.as_ref().to_path_buf(),
+            state: Mutex::new(ChassisHwState::new(root)),
+            board,
         }
+    }
+
+    pub fn new_with_board(
+        sysfs_root: impl AsRef<Path>,
+        board: &'static dyn SwitchBoard,
+    ) -> Self {
+        Self {
+            state: Mutex::new(ChassisHwState::new(sysfs_root)),
+            board,
+        }
+    }
+
+    pub fn board(&self) -> &'static dyn SwitchBoard {
+        self.board
+    }
+
+    pub fn status(&self) -> PlatformStatus {
+        self.state
+            .lock()
+            .expect("chassis hw state lock")
+            .status
+            .clone()
     }
 
     pub fn arm_watchdog(&self) -> ArmedWatchdog<'_> {
@@ -646,260 +677,52 @@ impl PlatformManager {
     }
 
     pub fn init_board(&self) -> Result<PlatformStatus, String> {
-        let gpio_root = self.sysfs_root.join("class/gpio");
-        let mut gpio_chips_found = 0usize;
-        for base in PCA9555_BASES {
-            if gpio_root.join(format!("gpiochip{}", base)).exists() {
-                gpio_chips_found += 1;
-            }
-        }
-
-        let qsfp_power_asserted = self.assert_qsfp_power(&gpio_root)?;
-
-        let mut qsfp_cplds_deasserted = 0usize;
-        for addr in QSFP_CPLD_BUS_ADDRS {
-            let dev_dir = self.sysfs_root.join(format!("bus/i2c/devices/{}", addr));
-            if dev_dir.exists() {
-                let mut search_dirs = vec![dev_dir.clone()];
-                let sub = dev_dir.join("cpld-qsfp28");
-                if sub.is_dir() {
-                    search_dirs.push(sub);
-                }
-                let mut i = 0;
-                while i < search_dirs.len() {
-                    if let Ok(entries) = fs::read_dir(&search_dirs[i]) {
-                        for ent in entries.flatten() {
-                            let name = ent.file_name();
-                            let s = name.to_string_lossy();
-                            if s.starts_with("port-") && ent.path().is_dir() {
-                                search_dirs.push(ent.path());
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-                for d in &search_dirs {
-                    for attr in ["qsfp_reset", "reset"] {
-                        let p = d.join(attr);
-                        if p.exists() {
-                            let _ = fs::write(&p, b"1\n");
-                        }
-                    }
-                    for attr in ["qsfp_lpmode", "lpmode", "lp_mode"] {
-                        let p = d.join(attr);
-                        if p.exists() {
-                            let _ = fs::write(&p, b"0\n");
-                        }
-                    }
-                }
-                qsfp_cplds_deasserted += 1;
-            }
-        }
-
-        let (max_temp_mc, fan_pwm_pct) = self.update_thermal_fans()?;
-        let watchdog_kicked = self.kick_watchdog()?;
-
-        Ok(PlatformStatus {
-            gpio_chips_found,
-            qsfp_power_asserted,
-            qsfp_cplds_deasserted,
-            fan_pwm_pct,
-            max_temp_mc,
-            watchdog_kicked,
-        })
+        let mut st = self.state.lock().expect("chassis hw state lock");
+        self.board.init_chassis_hw(&mut st)?;
+        Ok(st.status.clone())
     }
 
-    pub fn update_thermal_fans(&self) -> Result<(i32, u8), String> {
-        let hwmon_base = self
-            .sysfs_root
-            .join(format!("bus/i2c/devices/{}/hwmon", HWMON_CY8C_BUS_ADDR));
-        let mut max_temp_mc = 35_000i32;
-        let mut hwmon_dir: Option<PathBuf> = None;
-
-        if let Ok(entries) = fs::read_dir(&hwmon_base) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    hwmon_dir = Some(p);
-                    break;
-                }
-            }
-        }
-
-        if let Some(dir) = hwmon_dir {
-            for idx in 1..=8 {
-                let tp = dir.join(format!("temp{}_input", idx));
-                if let Ok(s) = fs::read_to_string(&tp) {
-                    if let Ok(mc) = s.trim().parse::<i32>() {
-                        if mc > max_temp_mc {
-                            max_temp_mc = mc;
-                        }
-                    }
-                }
-            }
-            let pwm_pct = compute_fan_pwm_pct(max_temp_mc);
-            let pwm_raw = ((pwm_pct as u32) * 255) / 100;
-            for idx in 1..=4 {
-                let pp = dir.join(format!("pwm{}", idx));
-                if pp.exists() {
-                    let _ = fs::write(&pp, format!("{}\n", pwm_raw));
-                }
-            }
-            return Ok((max_temp_mc, pwm_pct));
-        }
-
-        Ok((max_temp_mc, compute_fan_pwm_pct(max_temp_mc)))
-    }
-
-    pub fn assert_qsfp_power(&self, gpio_root: &Path) -> Result<bool, String> {
-        let named_val = gpio_root.join("qsfp_power_enable/value");
-        if named_val.exists() {
-            fs::write(&named_val, b"1\n")
-                .map_err(|e| format!("assert qsfp_power_enable: {}", e))?;
-            return Ok(true);
-        }
-
-        let i2c_gpio_dir = self
-            .sysfs_root
-            .join(format!("bus/i2c/devices/{}/gpio", QSFP_POWER_I2C_ADDR));
-        let mut base_num: Option<u16> = None;
-        if let Ok(entries) = fs::read_dir(&i2c_gpio_dir) {
-            for ent in entries.flatten() {
-                let name = ent.file_name();
-                if name.to_string_lossy().starts_with("gpiochip") && ent.path().is_dir() {
-                    if let Ok(base_str) = fs::read_to_string(ent.path().join("base")) {
-                        if let Ok(b) = base_str.trim().parse::<u16>() {
-                            base_num = Some(b);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let base = match base_num {
-            Some(b) => b,
-            None => return Ok(false),
-        };
-        let pin = base + QSFP_POWER_PIN_OFFSET;
-        let pin_dir = gpio_root.join(format!("gpio{}", pin));
-        let pin_val = pin_dir.join("value");
-        if !pin_val.exists() {
-            let export_path = gpio_root.join("export");
-            if export_path.exists() {
-                let _ = fs::write(&export_path, format!("{}\n", pin));
-            }
-        }
-        if !pin_dir.exists() {
-            return Ok(false);
-        }
-        let dir_path = pin_dir.join("direction");
-        if dir_path.exists() && fs::write(&dir_path, b"high\n").is_err() {
-            let _ = fs::write(&dir_path, b"out\n");
-        }
-        if pin_val.exists() {
-            fs::write(&pin_val, b"1\n")
-                .map_err(|e| format!("assert {}: {}", pin_val.display(), e))?;
-        }
-        Ok(true)
-    }
-
-    fn smbus_write_byte_i2c17(reg: u8, val: u8) -> Result<(), String> {
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(WATCHDOG_CPLD_I2C_DEV)
-            .map_err(|e| format!("open {}: {}", WATCHDOG_CPLD_I2C_DEV, e))?;
-        let rc_addr = unsafe { ioctl(f.as_raw_fd(), I2C_SLAVE_FORCE, WATCHDOG_CPLD_I2C_ADDR as c_ulong) };
-        if rc_addr < 0 {
-            return Err(format!(
-                "ioctl I2C_SLAVE_FORCE 0x{:02x}: {}",
-                WATCHDOG_CPLD_I2C_ADDR,
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut data = [0u8; 34];
-        data[0] = val;
-        let mut msg = I2cSmbusIoctlData {
-            read_write: I2C_SMBUS_WRITE,
-            command: reg,
-            size: I2C_SMBUS_BYTE_DATA,
-            data: &mut data,
-        };
-        let rc_smbus = unsafe { ioctl(f.as_raw_fd(), I2C_SMBUS, &mut msg as *mut I2cSmbusIoctlData) };
-        if rc_smbus < 0 {
-            return Err(format!(
-                "ioctl I2C_SMBUS reg 0x{:02x}=0x{:02x}: {}",
-                reg,
-                val,
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn kick_watchdog(&self) -> Result<bool, String> {
-        let wd_dir = self
-            .sysfs_root
-            .join(format!("bus/i2c/devices/{}", WATCHDOG_CPLD_BUS_ADDR));
-        if !wd_dir.exists() {
-            return Ok(false);
-        }
-        for attr in ["watchdog_keepalive", "wdt_kick", "watchdog", "ix1_mntr_enable"] {
-            let p = wd_dir.join(attr);
-            if p.exists() {
-                let val = if attr == "ix1_mntr_enable" { b"0x1\n".as_slice() } else { b"1\n".as_slice() };
-                fs::write(&p, val).map_err(|e| format!("kick {}: {}", p.display(), e))?;
-                return Ok(true);
-            }
-        }
-        if self.sysfs_root == Path::new("/sys") && Path::new(WATCHDOG_CPLD_I2C_DEV).exists() {
-            match Self::smbus_write_byte_i2c17(0x05, 0x00)
-                .and_then(|_| Self::smbus_write_byte_i2c17(0x06, 0x14))
-                .and_then(|_| Self::smbus_write_byte_i2c17(0x04, 0x01))
-            {
-                Ok(()) => return Ok(true),
-                Err(e) => {
-                    eprintln!("WARN: WDT_CPLD i2c kick failed: {}", e);
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(false)
+    pub fn poll_hw(&self) -> Result<(), String> {
+        let mut st = self.state.lock().expect("chassis hw state lock");
+        self.board.poll_chassis_hw(&mut st)
     }
 
     pub fn disarm_watchdog(&self) -> Result<(), String> {
-        let wd_dir = self
-            .sysfs_root
-            .join(format!("bus/i2c/devices/{}", WATCHDOG_CPLD_BUS_ADDR));
-        if wd_dir.exists() {
-            for attr in ["watchdog_keepalive", "wdt_kick", "watchdog", "ix1_mntr_enable"] {
-                let p = wd_dir.join(attr);
-                if p.exists() {
-                    let val = if attr == "ix1_mntr_enable" {
-                        b"0x0\n".as_slice()
-                    } else {
-                        b"0\n".as_slice()
-                    };
-                    fs::write(&p, val).map_err(|e| format!("disarm {}: {}", p.display(), e))?;
-                    return Ok(());
-                }
-            }
-        }
-        if self.sysfs_root == Path::new("/sys") && Path::new(WATCHDOG_CPLD_I2C_DEV).exists() {
-            Self::smbus_write_byte_i2c17(0x04, 0x00)?;
-        }
-        Ok(())
+        let mut st = self.state.lock().expect("chassis hw state lock");
+        self.board.disarm_chassis_hw(&mut st)
     }
 
     pub fn read_qsfp_eeproms(&self) -> Vec<QsfpEepromSummary> {
+        let sysfs_root = self
+            .state
+            .lock()
+            .expect("chassis hw state lock")
+            .sysfs_root
+            .clone();
+        let runtime_dir = (sysfs_root == Path::new("/sys")
+            && Path::new(RUNTIME_QSFP_I2C_DIR).exists())
+        .then_some(Path::new(RUNTIME_QSFP_I2C_DIR));
+        self.read_qsfp_eeproms_with_runtime_dir(runtime_dir)
+    }
+
+    pub fn read_qsfp_eeproms_with_runtime_dir(
+        &self,
+        runtime_dir: Option<&Path>,
+    ) -> Vec<QsfpEepromSummary> {
+        let sysfs_root = self
+            .state
+            .lock()
+            .expect("chassis hw state lock")
+            .sysfs_root
+            .clone();
         let mut out = Vec::new();
-        for (idx, bus) in (QSFP_EEPROM_BUS_START..=QSFP_EEPROM_BUS_END).enumerate() {
+        let cage_count = self.board.cages().len() as u8;
+        for cage in 1..=cage_count {
             let p = self
-                .sysfs_root
-                .join(format!("bus/i2c/devices/{}-0050/eeprom", bus));
+                .board
+                .qsfp_eeprom_path_at(&sysfs_root, runtime_dir, cage);
             if let Ok(bytes) = fs::read(&p) {
-                if let Some(sum) = parse_sff8436_eeprom((idx + 1) as u8, &bytes) {
+                if let Some(sum) = parse_sff8436_eeprom(cage, &bytes) {
                     out.push(sum);
                 }
             }
@@ -939,7 +762,7 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"TlvInfo\0");
         buf.push(1); // version
-        // TLVs: Product Name (0x21, len 3, "IX1") + Base MAC (0x24, len 6) + CRC (0xfe, len 4)
+        // TLVs: Product Name (0x21, len 3, "QCT") + Base MAC (0x24, len 6) + CRC (0xfe, len 4)
         let mut tlvs = Vec::new();
         tlvs.extend_from_slice(&[0x21, 3, b'I', b'X', b'1']);
         tlvs.extend_from_slice(&[0x24, 6, 0x02, 0x00, 0x00, 0x00, 0x01, 0xda]);
@@ -998,74 +821,6 @@ mod tests {
         write_knet_link_state_to(&p, "swp30s1", false).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "swp30s1=down\n");
         let _ = fs::remove_file(&p);
-    }
-
-    #[test]
-    fn resolves_dynamic_qsfp_power_gpio_and_sysfs_watchdog() {
-        let root = std::env::temp_dir().join(format!("lypy-plat-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let chip_dir = root.join("bus/i2c/devices/20-0023/gpio/gpiochip512");
-        fs::create_dir_all(&chip_dir).unwrap();
-        fs::write(chip_dir.join("base"), b"512\n").unwrap();
-
-        let gpio_root = root.join("class/gpio");
-        let pin_dir = gpio_root.join("gpio517");
-        fs::create_dir_all(&pin_dir).unwrap();
-        fs::write(pin_dir.join("direction"), b"in\n").unwrap();
-        fs::write(pin_dir.join("value"), b"0\n").unwrap();
-
-        let wd_dir = root.join("bus/i2c/devices/17-003f");
-        fs::create_dir_all(&wd_dir).unwrap();
-        fs::write(wd_dir.join("ix1_mntr_enable"), b"0x0\n").unwrap();
-
-        let pm = PlatformManager::new(&root);
-        assert!(pm.assert_qsfp_power(&gpio_root).unwrap());
-        assert_eq!(fs::read_to_string(pin_dir.join("direction")).unwrap(), "high\n");
-        assert_eq!(fs::read_to_string(pin_dir.join("value")).unwrap(), "1\n");
-        assert!(pm.kick_watchdog().unwrap());
-        assert_eq!(fs::read_to_string(wd_dir.join("ix1_mntr_enable")).unwrap(), "0x1\n");
-        pm.disarm_watchdog().unwrap();
-        assert_eq!(fs::read_to_string(wd_dir.join("ix1_mntr_enable")).unwrap(), "0x0\n");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn armed_watchdog_disarms_on_drop_and_explicit_disarm() {
-        let root = std::env::temp_dir().join(format!("lypy-wdt-guard-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-
-        let wd_dir = root.join("bus/i2c/devices/17-003f");
-        fs::create_dir_all(&wd_dir).unwrap();
-        let attr = wd_dir.join("ix1_mntr_enable");
-        fs::write(&attr, b"0x0\n").unwrap();
-
-        let pm = PlatformManager::new(&root);
-        {
-            let guard = pm.arm_watchdog();
-            assert!(guard.kick().unwrap());
-            assert_eq!(fs::read_to_string(&attr).unwrap(), "0x1\n");
-        }
-        assert_eq!(fs::read_to_string(&attr).unwrap(), "0x0\n");
-
-        let guard2 = pm.arm_watchdog();
-        assert!(guard2.kick().unwrap());
-        assert_eq!(fs::read_to_string(&attr).unwrap(), "0x1\n");
-        guard2.disarm().unwrap();
-        assert_eq!(fs::read_to_string(&attr).unwrap(), "0x0\n");
-
-        // Generic watchdog sysfs attr fallback uses 1\n / 0\n
-        fs::remove_file(&attr).unwrap();
-        let alt = wd_dir.join("wdt_kick");
-        fs::write(&alt, b"0\n").unwrap();
-        {
-            let guard3 = pm.arm_watchdog();
-            assert!(guard3.kick().unwrap());
-            assert_eq!(fs::read_to_string(&alt).unwrap(), "1\n");
-        }
-        assert_eq!(fs::read_to_string(&alt).unwrap(), "0\n");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1187,56 +942,6 @@ mod tests {
         assert!(set_knet_ethtool_link_settings("", 100_000, true).is_err());
         #[cfg(not(target_os = "linux"))]
         assert!(set_knet_ethtool_link_settings("swp32", 100_000, true).is_ok());
-    }
-
-    #[test]
-    fn init_board_deasserts_active_low_reset_and_clears_lpmode() {
-        let root = std::env::temp_dir().join(format!("lypy-cpld-reset-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-
-        let p1 = root.join("bus/i2c/devices/14-0038/cpld-qsfp28/port-1");
-        let p32 = root.join("bus/i2c/devices/14-0039/cpld-qsfp28/port-32");
-        fs::create_dir_all(&p1).unwrap();
-        fs::create_dir_all(&p32).unwrap();
-        fs::write(p1.join("reset"), b"0\n").unwrap();
-        fs::write(p1.join("lpmode"), b"1\n").unwrap();
-        fs::write(p32.join("qsfp_reset"), b"0\n").unwrap();
-        fs::write(p32.join("lp_mode"), b"1\n").unwrap();
-
-        let pm = PlatformManager::new(&root);
-        let status = pm.init_board().unwrap();
-        assert_eq!(status.qsfp_cplds_deasserted, 2);
-        assert_eq!(fs::read_to_string(p1.join("reset")).unwrap(), "1\n");
-        assert_eq!(fs::read_to_string(p1.join("lpmode")).unwrap(), "0\n");
-        assert_eq!(fs::read_to_string(p32.join("qsfp_reset")).unwrap(), "1\n");
-        assert_eq!(fs::read_to_string(p32.join("lp_mode")).unwrap(), "0\n");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn qct_t7032_ix1_wiring_table_lookup() {
-        assert_eq!(QCT_T7032_IX1_CAGES.len(), 32);
-        let c1 = qct_t7032_ix1_cage(1).unwrap();
-        assert_eq!(c1.phys_lane_base, 65);
-        assert_eq!(c1.lp_base, 68);
-        assert_eq!(c1.serdes_if_type, 13);
-
-        let c32 = qct_t7032_ix1_cage(32).unwrap();
-        assert_eq!(c32.phys_lane_base, 125);
-        assert_eq!(c32.lp_base, 130);
-        assert_eq!(c32.serdes_if_type, 16);
-
-        let (found, off) = qct_t7032_ix1_cage_by_phys_lane(67).unwrap();
-        assert_eq!(found.cage, 1);
-        assert_eq!(off, 2);
-
-        let (found32, off32) = qct_t7032_ix1_cage_by_phys_lane(125).unwrap();
-        assert_eq!(found32.cage, 32);
-        assert_eq!(off32, 0);
-
-        assert_eq!(qct_t7032_ix1_cage(0), None);
-        assert_eq!(qct_t7032_ix1_cage_by_phys_lane(0), None);
     }
 
     #[test]
@@ -1421,4 +1126,5 @@ mod tests {
         assert!(parsed_lr4.dom_flags.tx_power[1].low_warn);
         assert!(parsed_lr4.dom_flags.tx_power[2].high_alarm);
     }
+
 }

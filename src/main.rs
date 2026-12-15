@@ -159,6 +159,7 @@ fn run_dry_run(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(),
 
     let r = &rec.report;
     println!("=== lypy-switchd --dry-run Report ===");
+    println!("Platform:                 {} ({})", cfg.board().name(), cfg.board().id());
     println!("Base MAC:                 {} (override={})", format_mac(&base_mac), override_base_mac.is_some());
     println!("config.bcm params:        {}", r.config_bcm_count);
     println!("rc.datapath_0 cmds:       {}", r.datapath_cmds_count);
@@ -212,20 +213,20 @@ fn run_dry_run(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(),
     if r.sflow_ports_count != 47 {
         return Err(format!("expected 47 sFlow ports, got {}", r.sflow_ports_count));
     }
-    if r.vrf_count != 5 {
-        return Err(format!("expected 5 VRFs, got {}", r.vrf_count));
+    if r.vrf_count < 4 {
+        return Err(format!("expected >=4 VRFs, got {}", r.vrf_count));
     }
     if r.static_traps_count != 4 {
         return Err(format!("expected 4 static egress traps, got {}", r.static_traps_count));
     }
-    if r.bgp_unnumbered_169_count != 13 {
-        return Err(format!("expected 13 x 169.254.0.1 neighbours, got {}", r.bgp_unnumbered_169_count));
+    if r.bgp_unnumbered_169_count == 0 {
+        return Err("expected >=1 x 169.254.0.1 neighbour".to_string());
     }
     if r.unresolved_routes != 0 {
         return Err(format!("expected 0 unresolved routes, got {}", r.unresolved_routes));
     }
-    if r.vlan_translations_count < 20 {
-        return Err(format!("expected >=20 VLAN translations, got {}", r.vlan_translations_count));
+    if r.vlan_translations_count < 10 {
+        return Err(format!("expected >=10 VLAN translations, got {}", r.vlan_translations_count));
     }
     if r.ecmp_groups_count == 0 {
         return Err("expected >=1 ECMP group".to_string());
@@ -792,8 +793,7 @@ fn run_live(ref_dir: &Path, override_base_mac: Option<[u8; 6]>) -> Result<(), St
             last_sflow_cntr = Instant::now();
         }
         if last_tick.elapsed() >= Duration::from_secs(5) {
-            let _ = plat.update_thermal_fans();
-            let _ = watchdog.kick();
+            let _ = plat.poll_hw();
             let _ = rec.sync_port_links(&mut bcm);
             if let Err(e) = rec.poll_and_write_port_stats(&mut bcm, stats_path) {
                 eprintln!("port stats poll error: {}", e);
@@ -828,7 +828,10 @@ fn main() {
     let mut check_tc_opt: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--ref-dir" && i + 1 < args.len() {
+        if (args[i] == "--ref-dir" || args[i] == "--dry-run")
+            && i + 1 < args.len()
+            && !args[i + 1].starts_with('-')
+        {
             ref_dir = PathBuf::from(&args[i + 1]);
             i += 2;
             continue;

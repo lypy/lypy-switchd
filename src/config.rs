@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::platform::{
-    parse_port_cage_and_subport, qct_t7032_ix1_cage, qct_t7032_ix1_cage_by_phys_lane,
+use crate::boards::{
+    SwitchBoard, detect_board_from_bcm_params, detect_board_from_config_bcm,
+    find_board_from_bcm_params,
 };
+use crate::platform::parse_port_cage_and_subport;
 use crate::types::LogicalPort;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,8 +65,9 @@ impl RefConfig {
             } else {
                 InterfacesPortConfig::default()
             };
-            let cages = resolve_qct_ix1_cages(&splits, &intf)?;
-            let (generated, porttab) = render_qct_ix1_bcm_config(&bcm_text, &cages);
+            let devlink = DevlinkConfig::from_parts(splits, intf);
+            let board = detect_board_from_config_bcm(&bcm_text);
+            let (generated, porttab) = board.render_bcm_config_and_porttab(&bcm_text, &devlink)?;
             let bcm_params = parse_config_bcm(&generated);
             (bcm_params, porttab, Some(generated))
         } else {
@@ -93,6 +96,10 @@ impl RefConfig {
             datapath_cmds,
             generated_bcm_text,
         })
+    }
+
+    pub fn board(&self) -> &'static dyn SwitchBoard {
+        detect_board_from_bcm_params(&self.bcm_params)
     }
 }
 
@@ -141,6 +148,25 @@ pub struct PortLinkAttrs {
 pub struct InterfacesPortConfig {
     pub port_attrs: BTreeMap<(u8, u8), PortLinkAttrs>,
     pub referenced_ports: BTreeSet<(u8, Option<u8>)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevlinkConfig {
+    pub splits: BTreeMap<u8, CageSplit>,
+    pub interfaces: InterfacesPortConfig,
+}
+
+impl DevlinkConfig {
+    pub fn from_parts(
+        splits: BTreeMap<u8, CageSplit>,
+        interfaces: InterfacesPortConfig,
+    ) -> Self {
+        Self { splits, interfaces }
+    }
+
+    pub fn resolve_cages(&self) -> Result<Vec<CageConfig>, String> {
+        resolve_cage_configs(&self.splits, &self.interfaces)
+    }
 }
 
 fn strip_port_prefix(ifname: &str) -> Option<&str> {
@@ -500,7 +526,7 @@ pub fn parse_interfaces_file(path: &Path) -> Result<InterfacesPortConfig, String
     Ok(out)
 }
 
-pub fn resolve_qct_ix1_cages(
+pub fn resolve_cage_configs(
     splits: &BTreeMap<u8, CageSplit>,
     intf: &InterfacesPortConfig,
 ) -> Result<Vec<CageConfig>, String> {
@@ -611,6 +637,10 @@ fn is_per_port_bcm_key(key: &str) -> bool {
         || k.starts_with("dport_map_port_")
         || k.starts_with("phy_xaui_")
         || k.starts_with("xgxs_")
+        || k.starts_with("phy_chain_rx_polarity_flip_physical")
+        || k.starts_with("phy_chain_tx_polarity_flip_physical")
+        || k.starts_with("phy_chain_rx_lane_map_physical")
+        || k.starts_with("phy_chain_tx_lane_map_physical")
         || k.starts_with("port_init_")
         || k.starts_with("serdes_if_type_")
         || k.starts_with("pbmp_")
@@ -627,29 +657,7 @@ fn is_per_port_bcm_key(key: &str) -> bool {
     false
 }
 
-fn format_pbmp_hex(words: &[u32; 5]) -> String {
-    let mut hi = 4usize;
-    while hi > 0 && words[hi] == 0 {
-        hi -= 1;
-    }
-    let mut out = format!("0x{:x}", words[hi]);
-    for i in (0..hi).rev() {
-        out.push_str(&format!("{:08x}", words[i]));
-    }
-    out
-}
-
-fn set_pbmp_bit(words: &mut [u32; 5], bit: usize) {
-    let idx = bit / 32;
-    let off = bit % 32;
-    if idx < words.len() {
-        words[idx] |= 1u32 << off;
-    }
-}
-
-pub fn render_qct_ix1_bcm_config(base_bcm_text: &str, cages: &[CageConfig]) -> (String, Vec<PortEntry>) {
-    use std::fmt::Write as _;
-
+pub(crate) fn strip_per_port_bcm_keys(base_bcm_text: &str) -> String {
     let mut out = String::with_capacity(base_bcm_text.len() + 16_384);
     for raw_line in base_bcm_text.lines() {
         let t = raw_line.trim();
@@ -663,170 +671,85 @@ pub fn render_qct_ix1_bcm_config(base_bcm_text: &str, cages: &[CageConfig]) -> (
         out.push_str(raw_line);
         out.push('\n');
     }
+    out
+}
 
-    struct ResolvedPort {
-        sdk_intf: String,
-        lp: u16,
-        phys_lane: u16,
-        speed_gbps: u32,
-        rx_pol: u16,
-        tx_pol: u16,
-        rx_lane_map: u16,
-        tx_lane_map: u16,
-        autoneg: bool,
-        duplex_full: bool,
-        serdes_if_type: u8,
+pub(crate) fn format_pbmp_hex(words: &[u32; 5]) -> String {
+    let mut hi = 4usize;
+    while hi > 0 && words[hi] == 0 {
+        hi -= 1;
     }
+    let mut out = format!("0x{:x}", words[hi]);
+    for i in (0..hi).rev() {
+        out.push_str(&format!("{:08x}", words[i]));
+    }
+    out
+}
 
-    let mut resolved = Vec::new();
-    let mut porttab = Vec::new();
-    let mut xport_words = [0u32; 5];
+pub(crate) fn set_pbmp_bit(words: &mut [u32; 5], bit: usize) {
+    let idx = bit / 32;
+    let off = bit % 32;
+    if idx < words.len() {
+        words[idx] |= 1u32 << off;
+    }
+}
 
-    for cc in cages {
-        let Some(wiring) = qct_t7032_ix1_cage(cc.cage) else {
-            continue;
-        };
-        let sub_count: u8 = match cc.split {
-            CageSplit::Unfanned1x => 1,
-            CageSplit::Split2x => 2,
-            CageSplit::Split4x => 4,
-        };
-        for s in 0..sub_count {
-            let linux_intf = match cc.split {
-                CageSplit::Unfanned1x => format!("swp{}", cc.cage),
-                CageSplit::Split2x | CageSplit::Split4x => format!("swp{}s{}", cc.cage, s),
-            };
-            let lp = wiring.lp_base + (s as u16);
-            let phys_lane = match cc.split {
-                CageSplit::Unfanned1x => wiring.phys_lane_base,
-                CageSplit::Split2x => wiring.phys_lane_base + (s as u16) * 2,
-                CageSplit::Split4x => wiring.phys_lane_base + (s as u16),
-            };
-            let (rx_pol, tx_pol) = match cc.split {
-                CageSplit::Unfanned1x => (wiring.rx_pol_4b, wiring.tx_pol_4b),
-                CageSplit::Split2x => (
-                    (wiring.rx_pol_4b >> (s * 2)) & 0x3,
-                    (wiring.tx_pol_4b >> (s * 2)) & 0x3,
-                ),
-                CageSplit::Split4x => ((wiring.rx_pol_4b >> s) & 1, (wiring.tx_pol_4b >> s) & 1),
-            };
-            let sdk_intf = if cc.speed_gbps >= 100 {
-                format!("ce{}", lp)
-            } else {
-                format!("xe{}", lp)
-            };
-            set_pbmp_bit(&mut xport_words, lp as usize);
-            if let Ok(logical_port) = LogicalPort::try_new(lp as i32) {
-                porttab.push(PortEntry {
-                    linux_intf: linux_intf.clone(),
-                    sdk_intf: sdk_intf.clone(),
-                    unit: 0,
-                    is_fabric: false,
-                    logical_port,
-                    num_ganged_ports: 1,
-                    is_loopback: false,
-                });
-            }
-            resolved.push(ResolvedPort {
-                sdk_intf,
-                lp,
-                phys_lane,
-                speed_gbps: cc.speed_gbps,
-                rx_pol,
-                tx_pol,
-                rx_lane_map: wiring.rx_lane_map,
-                tx_lane_map: wiring.tx_lane_map,
-                autoneg: cc.autoneg,
-                duplex_full: cc.duplex_full,
-                serdes_if_type: wiring.serdes_if_type,
-            });
-        }
-    }
-
-    let mut valid_words = xport_words;
-    for bit in [0usize, 33, 67, 101, 135] {
-        set_pbmp_bit(&mut valid_words, bit);
-    }
-    let xport_hex = format_pbmp_hex(&xport_words);
-    let valid_hex = format_pbmp_hex(&valid_words);
-
-    let _ = writeln!(out, "pbmp_xport_xe.0={}", xport_hex);
-    let _ = writeln!(out, "pbmp_valid.0={}", valid_hex);
-    let _ = writeln!(out, "pbmp_oversubscribe.0={}", xport_hex);
-
-    for p in &resolved {
-        let _ = writeln!(out, "dport_map_port_{}.0={}", p.lp, p.lp);
-    }
-    for p in &resolved {
-        let _ = writeln!(out, "portmap_{}.0={}:{}", p.lp, p.phys_lane, p.speed_gbps);
-        let _ = writeln!(out, "phy_xaui_rx_polarity_flip_{}.0=0x{:04x}", p.lp, p.rx_pol);
-        let _ = writeln!(out, "phy_xaui_tx_polarity_flip_{}.0=0x{:04x}", p.lp, p.tx_pol);
-        let _ = writeln!(out, "xgxs_rx_lane_map_{}.0=0x{:04x}", p.lp, p.rx_lane_map);
-        let _ = writeln!(out, "xgxs_tx_lane_map_{}.0=0x{:04x}", p.lp, p.tx_lane_map);
-    }
-    for p in &resolved {
-        let _ = writeln!(out, "port_init_autoneg_{}={}", p.lp, u8::from(p.autoneg));
-        let _ = writeln!(out, "port_init_duplex_{}={}", p.lp, u8::from(p.duplex_full));
-    }
-    for p in &resolved {
-        let _ = writeln!(out, "serdes_if_type_{}={}", p.lp, p.serdes_if_type);
-    }
+pub(crate) fn write_port_buffer_config(out: &mut String, ports: &[(String, u32)]) {
+    use std::fmt::Write as _;
 
     for q in [0u8, 1, 3, 4, 5, 6] {
-        for p in &resolved {
-            let q_guar = if p.speed_gbps >= 100 {
+        for (sdk_intf, speed_gbps) in ports {
+            let q_guar = if *speed_gbps >= 100 {
                 20
-            } else if p.speed_gbps >= 40 {
+            } else if *speed_gbps >= 40 {
                 8
             } else {
                 2
             };
-            let _ = writeln!(out, "buf.queue{}.guarantee_{}={}", q, p.sdk_intf, q_guar);
+            let _ = writeln!(out, "buf.queue{}.guarantee_{}={}", q, sdk_intf, q_guar);
         }
     }
     for q in [0u8, 1, 3, 4, 5, 6] {
-        for p in &resolved {
-            let _ = writeln!(out, "buf.mqueue{}.guarantee_{}=0", q, p.sdk_intf);
+        for (sdk_intf, _) in ports {
+            let _ = writeln!(out, "buf.mqueue{}.guarantee_{}=0", q, sdk_intf);
         }
     }
-    for p in &resolved {
-        let (pg0, pg2, pg7) = if p.speed_gbps >= 100 {
+    for (sdk_intf, speed_gbps) in ports {
+        let (pg0, pg2, pg7) = if *speed_gbps >= 100 {
             (1150, 10, 10)
-        } else if p.speed_gbps >= 40 {
+        } else if *speed_gbps >= 40 {
             (460, 4, 4)
         } else {
             (115, 1, 1)
         };
-        let _ = writeln!(out, "buf.prigroup0.guarantee_{}={}", p.sdk_intf, pg0);
-        let _ = writeln!(out, "buf.prigroup2.guarantee_{}={}", p.sdk_intf, pg2);
-        let _ = writeln!(out, "buf.prigroup7.guarantee_{}={}", p.sdk_intf, pg7);
+        let _ = writeln!(out, "buf.prigroup0.guarantee_{}={}", sdk_intf, pg0);
+        let _ = writeln!(out, "buf.prigroup2.guarantee_{}={}", sdk_intf, pg2);
+        let _ = writeln!(out, "buf.prigroup7.guarantee_{}={}", sdk_intf, pg7);
     }
-    for p in &resolved {
+    for (sdk_intf, _) in ports {
         for (pg, lim, res) in [(0u8, 8452u32, 7952u32), (2, 1690, 1190), (7, 18594, 18094)] {
-            let _ = writeln!(out, "buf.prigroup{}.pool_scale_{}=-1", pg, p.sdk_intf);
-            let _ = writeln!(out, "buf.prigroup{}.pool_limit_{}={}", pg, p.sdk_intf, lim);
-            let _ = writeln!(out, "buf.prigroup{}.pool_resume_{}={}", pg, p.sdk_intf, res);
+            let _ = writeln!(out, "buf.prigroup{}.pool_scale_{}=-1", pg, sdk_intf);
+            let _ = writeln!(out, "buf.prigroup{}.pool_limit_{}={}", pg, sdk_intf, lim);
+            let _ = writeln!(out, "buf.prigroup{}.pool_resume_{}={}", pg, sdk_intf, res);
         }
     }
-    for p in &resolved {
+    for (sdk_intf, _) in ports {
         for pg in [0u8, 2, 7] {
-            let _ = writeln!(out, "buf.prigroup{}.device_headroom_enable_{}=1", pg, p.sdk_intf);
-            let _ = writeln!(out, "buf.prigroup{}.headroom_{}=0", pg, p.sdk_intf);
+            let _ = writeln!(out, "buf.prigroup{}.device_headroom_enable_{}=1", pg, sdk_intf);
+            let _ = writeln!(out, "buf.prigroup{}.headroom_{}=0", pg, sdk_intf);
         }
     }
-    for p in &resolved {
+    for (sdk_intf, _) in ports {
         let _ = writeln!(
             out,
             "buf.map.pri.prigroup_{}=0,0,2,0,0,0,0,7,0,0,0,0,0,0,0,0",
-            p.sdk_intf
+            sdk_intf
         );
     }
-
-    let _ = porttab.iter().map(|e| &e.linux_intf).count();
-    (out, porttab)
 }
 
 pub fn parse_running_bcm_cages(bcm_text: &str) -> BTreeMap<u8, (CageSplit, u32)> {
+    let board = detect_board_from_config_bcm(bcm_text);
     let params = parse_config_bcm(bcm_text);
     let mut grouped: BTreeMap<u8, Vec<(u8, u32)>> = BTreeMap::new();
     for (k, v) in &params {
@@ -840,7 +763,7 @@ pub fn parse_running_bcm_cages(bcm_text: &str) -> BTreeMap<u8, (CageSplit, u32)>
         let Some(speed_gbps) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
-        if let Some((wiring, offset)) = qct_t7032_ix1_cage_by_phys_lane(phys_lane) {
+        if let Some((wiring, offset)) = board.cage_by_phys_lane(phys_lane) {
             grouped.entry(wiring.cage).or_default().push((offset, speed_gbps));
         }
     }
@@ -877,7 +800,7 @@ pub fn check_breakout_drift(
     } else {
         InterfacesPortConfig::default()
     };
-    let desired = resolve_qct_ix1_cages(&splits, &intf)?;
+    let desired = DevlinkConfig::from_parts(splits, intf).resolve_cages()?;
 
     let mut drifts = Vec::new();
     for cc in desired {
@@ -911,6 +834,8 @@ pub fn parse_config_bcm(text: &str) -> BTreeMap<String, String> {
 pub fn derive_porttab_from_config_bcm(
     bcm_params: &BTreeMap<String, String>,
 ) -> Result<Vec<PortEntry>, String> {
+    let board = find_board_from_bcm_params(bcm_params);
+
     let mut cages: BTreeMap<u32, Vec<(u32, LogicalPort, u32)>> = BTreeMap::new();
 
     for (key, val) in bcm_params {
@@ -945,8 +870,12 @@ pub fn derive_porttab_from_config_bcm(
             format!("config.bcm '{}={}': invalid speed_gbps: {}", key, val, e)
         })?;
 
-        let cage = ((phys_lane - 1) / 4) + 1;
-        let subport = (phys_lane - 1) % 4;
+        let (cage, subport) = match board
+            .and_then(|b| b.cage_by_phys_lane(phys_lane as u16))
+        {
+            Some((wiring, off)) => (u32::from(wiring.cage), u32::from(off)),
+            None => (((phys_lane - 1) / 4) + 1, (phys_lane - 1) % 4),
+        };
         cages
             .entry(cage)
             .or_default()
@@ -963,7 +892,11 @@ pub fn derive_porttab_from_config_bcm(
         if entries.len() == 1 && entries[0].0 == 0 && entries[0].2 >= 40 {
             let (_, logical_port, speed_gbps) = entries[0];
             let sdk_intf = if speed_gbps >= 100 {
-                format!("ce{}", cage - 1)
+                if board.is_some() {
+                    format!("ce{}", logical_port.as_raw())
+                } else {
+                    format!("ce{}", cage - 1)
+                }
             } else {
                 format!("xe{}", logical_port.as_raw())
             };
@@ -1171,135 +1104,6 @@ portmap_130=125:100
     }
 
     #[test]
-    fn generates_exact_ix1_bcm_config_and_porttab_from_devlink_and_interfaces() {
-        let devlink = "# QCT T7032-IX1 breakout cages
-port split swp1 count 4
-port split swp2 count 4
-port split swp3 count 4
-port split swp30 count 4
-port split swp31 count 4
-";
-        let splits = parse_devlink_conf(devlink).unwrap();
-        assert_eq!(splits.len(), 5);
-        assert!(parse_devlink_conf("port split swp1s0 count 4").is_err());
-        assert!(parse_devlink_conf("port split swp1 count 8").is_err());
-
-        let intf_txt = "
-auto lo swp2s0 swp30s1.10 swp32.100 swp32.400
-iface swp32 inet manual
-    link-speed 40000
-    link-duplex full
-    link-autoneg off
-iface swp31s0 inet manual
-    link-speed 10000
-    link-duplex full
-    link-autoneg off
-";
-        let intf = parse_interfaces_text_with_base(intf_txt, Path::new("/etc/network")).unwrap();
-        let cages = resolve_qct_ix1_cages(&splits, &intf).unwrap();
-        assert_eq!(cages.len(), 32);
-
-        let base_bcm = "mdio_output_delay=15
-l3_alpm_enable=2
-buf.queue0.qgroup_id=-1
-buf.mqueue0.guarantee_cpu0=546
-buf.prigroup0.guarantee_cpu0=45
-buf.map.pri.prigroup_cpu0=0,0,2,0,0,0,0,7,0,0,0,0,0,0,0,0
-dport_map_enable=1
-phy_ext_rom_boot=0
-portmap_999.0=1:10
-buf.queue0.guarantee_xe999=2
-pbmp_xport_xe.0=0x1
-";
-        let (generated, porttab) = render_qct_ix1_bcm_config(base_bcm, &cages);
-        let params = parse_config_bcm(&generated);
-
-        // Stale per-port keys stripped, _cpu0 and global keys retained
-        assert!(!params.contains_key("portmap_999.0"));
-        assert!(!params.contains_key("buf.queue0.guarantee_xe999"));
-        assert_eq!(params.get("l3_alpm_enable").map(String::as_str), Some("2"));
-        assert_eq!(params.get("buf.mqueue0.guarantee_cpu0").map(String::as_str), Some("546"));
-        assert_eq!(params.get("buf.prigroup0.guarantee_cpu0").map(String::as_str), Some("45"));
-        assert_eq!(params.get("dport_map_enable").map(String::as_str), Some("1"));
-        assert_eq!(params.get("phy_ext_rom_boot").map(String::as_str), Some("0"));
-
-        // Exact switch-a pbmp masks
-        assert_eq!(
-            params.get("pbmp_xport_xe.0").map(String::as_str),
-            Some("0x7fc4444411111fff04444444422222222")
-        );
-        assert_eq!(
-            params.get("pbmp_valid.0").map(String::as_str),
-            Some("0x87fc4444611111fff84444444622222223")
-        );
-        assert_eq!(
-            params.get("pbmp_oversubscribe.0").map(String::as_str),
-            Some("0x7fc4444411111fff04444444422222222")
-        );
-
-        // Exact 47 PortEntry records
-        assert_eq!(porttab.len(), 47);
-        let expected_ports: &[(&str, &str, i32)] = &[
-            ("swp1s0", "xe68", 68), ("swp1s1", "xe69", 69), ("swp1s2", "xe70", 70), ("swp1s3", "xe71", 71),
-            ("swp2s0", "xe72", 72), ("swp2s1", "xe73", 73), ("swp2s2", "xe74", 74), ("swp2s3", "xe75", 75),
-            ("swp3s0", "xe76", 76), ("swp3s1", "xe77", 77), ("swp3s2", "xe78", 78), ("swp3s3", "xe79", 79),
-            ("swp4", "ce80", 80), ("swp5", "ce46", 46), ("swp6", "ce42", 42), ("swp7", "ce54", 54),
-            ("swp8", "ce50", 50), ("swp9", "ce62", 62), ("swp10", "ce58", 58), ("swp11", "ce38", 38),
-            ("swp12", "ce34", 34), ("swp13", "ce84", 84), ("swp14", "ce88", 88), ("swp15", "ce92", 92),
-            ("swp16", "ce96", 96), ("swp17", "ce102", 102), ("swp18", "ce106", 106), ("swp19", "ce110", 110),
-            ("swp20", "ce114", 114), ("swp21", "ce29", 29), ("swp22", "ce25", 25), ("swp23", "ce5", 5),
-            ("swp24", "ce1", 1), ("swp25", "ce13", 13), ("swp26", "ce9", 9), ("swp27", "ce21", 21),
-            ("swp28", "ce17", 17), ("swp29", "ce118", 118),
-            ("swp30s0", "xe122", 122), ("swp30s1", "xe123", 123), ("swp30s2", "xe124", 124), ("swp30s3", "xe125", 125),
-            ("swp31s0", "xe126", 126), ("swp31s1", "xe127", 127), ("swp31s2", "xe128", 128), ("swp31s3", "xe129", 129),
-            ("swp32", "xe130", 130),
-        ];
-        for (pe, &(li, si, lp)) in porttab.iter().zip(expected_ports.iter()) {
-            assert_eq!(pe.linux_intf, li);
-            assert_eq!(pe.sdk_intf, si);
-            assert_eq!(pe.logical_port.as_raw(), lp);
-        }
-
-        // Exact SerDes polarities & lane maps for swp1s0..swp1s3, swp4, swp24, swp30s0..swp32
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_68.0").unwrap(), "0x0001");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_68.0").unwrap(), "0x0000");
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_69.0").unwrap(), "0x0001");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_69.0").unwrap(), "0x0001");
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_70.0").unwrap(), "0x0000");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_70.0").unwrap(), "0x0000");
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_71.0").unwrap(), "0x0001");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_71.0").unwrap(), "0x0001");
-        assert_eq!(params.get("xgxs_rx_lane_map_68.0").unwrap(), "0x1230");
-        assert_eq!(params.get("xgxs_tx_lane_map_68.0").unwrap(), "0x3012");
-
-        assert_eq!(params.get("portmap_80.0").unwrap(), "77:100");
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_80.0").unwrap(), "0x0005");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_80.0").unwrap(), "0x0000");
-        assert_eq!(params.get("xgxs_rx_lane_map_80.0").unwrap(), "0x2130");
-        assert_eq!(params.get("xgxs_tx_lane_map_80.0").unwrap(), "0x3210");
-
-        assert_eq!(params.get("portmap_1.0").unwrap(), "1:100");
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_1.0").unwrap(), "0x000a");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_1.0").unwrap(), "0x0007");
-        assert_eq!(params.get("xgxs_rx_lane_map_1.0").unwrap(), "0x3120");
-        assert_eq!(params.get("xgxs_tx_lane_map_1.0").unwrap(), "0x1230");
-
-        assert_eq!(params.get("portmap_122.0").unwrap(), "117:10");
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_122.0").unwrap(), "0x0000");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_122.0").unwrap(), "0x0001");
-        assert_eq!(params.get("serdes_if_type_122").unwrap(), "16");
-        assert_eq!(params.get("portmap_130.0").unwrap(), "125:40");
-        assert_eq!(params.get("phy_xaui_rx_polarity_flip_130.0").unwrap(), "0x000a");
-        assert_eq!(params.get("phy_xaui_tx_polarity_flip_130.0").unwrap(), "0x0003");
-        assert_eq!(params.get("xgxs_rx_lane_map_130.0").unwrap(), "0x0321");
-        assert_eq!(params.get("xgxs_tx_lane_map_130.0").unwrap(), "0x3021");
-        assert_eq!(params.get("serdes_if_type_130").unwrap(), "16");
-        assert_eq!(params.get("buf.queue0.guarantee_xe130").unwrap(), "8");
-        assert_eq!(params.get("buf.prigroup0.guarantee_xe130").unwrap(), "460");
-        assert_eq!(params.get("buf.prigroup0.guarantee_ce80").unwrap(), "1150");
-    }
-
-    #[test]
     fn breakout_drift_and_source_include_and_pm4x25_validation() {
         let tmp = std::env::temp_dir().join(format!("lypy-drift-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -1327,8 +1131,10 @@ pbmp_xport_xe.0=0x1
         let intf = parse_interfaces_file(&intf_path).unwrap();
         assert!(intf.referenced_ports.contains(&(32, None)));
         assert!(intf.referenced_ports.contains(&(1, Some(0))));
-        let cages = resolve_qct_ix1_cages(&splits, &intf).unwrap();
-        let (running_bcm, _) = render_qct_ix1_bcm_config("l3_alpm_enable=2\n", &cages);
+        let devlink = DevlinkConfig::from_parts(splits, intf);
+        let running_bcm = detect_board_from_config_bcm("l3_alpm_enable=2\n")
+            .render_bcm_config("l3_alpm_enable=2\n", &devlink)
+            .unwrap();
         fs::write(&running_path, &running_bcm).unwrap();
 
         // 1. Clean match

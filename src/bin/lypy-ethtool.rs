@@ -5,15 +5,15 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
+use lypy_switchd::boards::detect_board_from_sysfs_at;
 use lypy_switchd::platform::{
-    QsfpChannelFlags, QsfpDomFlags, QsfpDomReadings, QsfpEepromSummary,
+    QsfpChannelFlags, QsfpDomFlags, QsfpDomReadings, QsfpEepromSummary, RUNTIME_QSFP_I2C_DIR,
     parse_port_cage_and_subport, parse_sff8436_eeprom,
 };
 
 const DEFAULT_PORT_STATS_PATH: &str = "/run/lypy-switchd/port-stats.json";
 const DEFAULT_SYSFS_ROOT: &str = "/sys";
 const DEFAULT_REAL_ETHTOOL: &str = "/usr/sbin/ethtool.distrib";
-const QSFP_I2C_BUS_OFFSET: u16 = 21;
 const MAX_QSFP_EEPROM_BYTES: u64 = 640;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,9 +483,24 @@ fn format_module_info(ifname: &str, summary: &QsfpEepromSummary) -> String {
     out
 }
 
+fn module_eeprom_path_with_runtime(
+    sysfs_root: &Path,
+    runtime_dir: Option<&Path>,
+    cage: u8,
+) -> PathBuf {
+    if let Some(dir) = runtime_dir {
+        let rt_path = dir.join(format!("qsfp-{}/eeprom", cage));
+        if rt_path.exists() {
+            return rt_path;
+        }
+    }
+    detect_board_from_sysfs_at(sysfs_root).qsfp_eeprom_path_at(sysfs_root, None, cage)
+}
+
 fn module_eeprom_path(sysfs_root: &Path, cage: u8) -> PathBuf {
-    let bus = QSFP_I2C_BUS_OFFSET + u16::from(cage);
-    sysfs_root.join(format!("bus/i2c/devices/{}-0050/eeprom", bus))
+    let runtime_dir = (sysfs_root == Path::new("/sys"))
+        .then_some(Path::new(RUNTIME_QSFP_I2C_DIR));
+    module_eeprom_path_with_runtime(sysfs_root, runtime_dir, cage)
 }
 
 fn read_eeprom_bytes(eeprom_path: &Path) -> std::io::Result<Vec<u8>> {
@@ -876,5 +891,37 @@ mod tests {
         assert!(out.contains("Module temperature low alarm              : Off"));
         assert!(out.contains("Module temperature high warning           : Off"));
         assert!(out.contains("Module temperature low warning            : Off"));
+    }
+
+    #[test]
+    fn resolves_module_eeprom_paths_for_detected_boards() {
+        let root = env::temp_dir().join(format!("lypy-ethtool-plat-paths-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Default / 0xb960 -> buses 22..53
+        assert!(module_eeprom_path(&root, 1).ends_with("bus/i2c/devices/22-0050/eeprom"));
+        assert!(module_eeprom_path(&root, 32).ends_with("bus/i2c/devices/53-0050/eeprom"));
+
+        // PCI 14e4:b870 -> buses 31..62
+        let pci = root.join("bus/pci/devices/0000:02:00.0");
+        fs::create_dir_all(&pci).unwrap();
+        fs::write(pci.join("vendor"), b"0x14e4\n").unwrap();
+        fs::write(pci.join("device"), b"0xb870\n").unwrap();
+        assert!(module_eeprom_path(&root, 1).ends_with("bus/i2c/devices/31-0050/eeprom"));
+        assert!(module_eeprom_path(&root, 32).ends_with("bus/i2c/devices/62-0050/eeprom"));
+
+        let rt = root.join("run_i2c");
+        fs::create_dir_all(rt.join("qsfp-5")).unwrap();
+        fs::write(rt.join("qsfp-5/eeprom"), b"dummy").unwrap();
+        assert_eq!(
+            module_eeprom_path_with_runtime(&root, Some(&rt), 5),
+            rt.join("qsfp-5/eeprom")
+        );
+        assert!(
+            module_eeprom_path_with_runtime(&root, Some(&rt), 6)
+                .ends_with("bus/i2c/devices/36-0050/eeprom")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

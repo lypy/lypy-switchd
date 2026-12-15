@@ -845,19 +845,24 @@ impl DynamicEgressAllocator {
     }
 }
 
-/// ECMP group identifier (>= 200_000). Disjoint from static traps and dynamic egress IDs.
+/// ECMP group identifier (200_000..=204_095). Disjoint from static traps and dynamic egress IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EcmpGroupId(i32);
 
 impl EcmpGroupId {
     pub const MIN_RAW: i32 = 200_000;
+    /// Trident 3 X7 RIOT underlay ECMP groups start after split_idx (2048) +
+    /// EGR_VPLAG_GROUP (256) = 202_304, with double-wide L3_ECMP_COUNT slots (step = 2).
+    pub const UNDERLAY_MIN_RAW: i32 = Self::MIN_RAW + 2048 + 256;
+    pub const MAX_RAW: i32 = 204_095;
 
     pub fn try_new(id: i32) -> Result<Self, String> {
-        if id < Self::MIN_RAW {
+        if !(Self::MIN_RAW..=Self::MAX_RAW).contains(&id) {
             return Err(format!(
-                "invalid ECMP group ID {}: expected >= {}",
+                "invalid ECMP group ID {}: expected {}..={}",
                 id,
-                Self::MIN_RAW
+                Self::MIN_RAW,
+                Self::MAX_RAW
             ));
         }
         Ok(Self(id))
@@ -872,6 +877,7 @@ impl EcmpGroupId {
 #[derive(Debug, Clone)]
 pub struct EcmpGroupAllocator {
     next: i32,
+    step: i32,
 }
 
 impl Default for EcmpGroupAllocator {
@@ -884,12 +890,41 @@ impl EcmpGroupAllocator {
     pub const fn new() -> Self {
         Self {
             next: EcmpGroupId::MIN_RAW,
+            step: 1,
         }
+    }
+
+    pub fn configure(&mut self, start: i32, step: i32) -> Result<(), String> {
+        if step <= 0 {
+            return Err(format!("invalid ECMP group step {}: expected > 0", step));
+        }
+        EcmpGroupId::try_new(start)?;
+        if step > 1 {
+            EcmpGroupId::try_new(start + step - 1)?;
+        }
+        self.next = start;
+        self.step = step;
+        Ok(())
+    }
+
+    pub fn set_next(&mut self, next: i32) -> Result<(), String> {
+        self.configure(next, self.step)
+    }
+
+    pub const fn next_raw(&self) -> i32 {
+        self.next
+    }
+
+    pub const fn step(&self) -> i32 {
+        self.step
     }
 
     pub fn alloc(&mut self) -> Result<EcmpGroupId, String> {
         let id = EcmpGroupId::try_new(self.next)?;
-        self.next += 1;
+        if self.step > 1 {
+            EcmpGroupId::try_new(self.next + self.step - 1)?;
+        }
+        self.next += self.step;
         Ok(id)
     }
 }
@@ -1546,5 +1581,35 @@ mod tests {
         assert_eq!(alloc.alloc().unwrap().as_u16(), 3731);
         assert_eq!(alloc.alloc().unwrap().as_u16(), 3732);
         assert_eq!(alloc.alloc().unwrap().as_u16(), 3734);
+    }
+
+    #[test]
+    fn ecmp_group_id_allows_underlay_range_and_rejects_above_max() {
+        assert!(EcmpGroupId::try_new(EcmpGroupId::MIN_RAW).is_ok());
+        assert_eq!(EcmpGroupId::UNDERLAY_MIN_RAW, 202_304);
+        assert!(EcmpGroupId::try_new(EcmpGroupId::UNDERLAY_MIN_RAW).is_ok());
+        assert!(EcmpGroupId::try_new(EcmpGroupId::MAX_RAW).is_ok());
+        assert!(EcmpGroupId::try_new(EcmpGroupId::MAX_RAW + 1).is_err());
+
+        // Single-wide step = 1 from 200_000
+        let mut alloc_ix1 = EcmpGroupAllocator::new();
+        assert_eq!(alloc_ix1.next_raw(), 200_000);
+        assert_eq!(alloc_ix1.step(), 1);
+        assert_eq!(alloc_ix1.alloc().unwrap().as_raw(), 200_000);
+        assert_eq!(alloc_ix1.alloc().unwrap().as_raw(), 200_001);
+        assert_eq!(alloc_ix1.alloc().unwrap().as_raw(), 200_002);
+
+        // Double-wide RIOT step = 2 from 202_304 (split_idx 2048 + EGR_VPLAG_GROUP 256)
+        let mut alloc_ix7 = EcmpGroupAllocator::new();
+        alloc_ix7.configure(EcmpGroupId::UNDERLAY_MIN_RAW, 2).unwrap();
+        assert_eq!(alloc_ix7.next_raw(), 202_304);
+        assert_eq!(alloc_ix7.step(), 2);
+        assert_eq!(alloc_ix7.alloc().unwrap().as_raw(), 202_304);
+        assert_eq!(alloc_ix7.alloc().unwrap().as_raw(), 202_306);
+        assert_eq!(alloc_ix7.alloc().unwrap().as_raw(), 202_308);
+
+        // Reject invalid steps and double-wide overflow past MAX_RAW
+        assert!(alloc_ix7.configure(EcmpGroupId::UNDERLAY_MIN_RAW, 0).is_err());
+        assert!(alloc_ix7.configure(EcmpGroupId::MAX_RAW, 2).is_err());
     }
 }

@@ -17,6 +17,7 @@ pub mod ffi {
     pub const BCM_L2_STATION_ARP_RARP: u32 = 16;
     pub const BCM_L2_STATION_IPV4: u32 = 4;
     pub const BCM_L2_STATION_IPV6: u32 = 8;
+    pub const BCM_L2_STATION_UNDERLAY: u32 = 32768;
     pub const BCM_L3_DST_DISCARD: u32 = 1048576;
     pub const BCM_L3_L2TOCPU: u32 = 4096;
     pub const BCM_PORT_FLOOD_BLOCK_BCAST: u32 = 1;
@@ -48,6 +49,7 @@ pub mod ffi {
     pub const bcm_stat_val_e_snmpBcmCustomReceive6: bcm_stat_val_e = 136;
     pub const bcm_stat_val_e_snmpBcmCustomReceive7: bcm_stat_val_e = 137;
     pub const bcm_stat_val_e_snmpBcmCustomReceive8: bcm_stat_val_e = 138;
+    pub const bcm_stat_val_e_snmpBcmCustomReceive9: bcm_stat_val_e = 281;
     pub const BCM_VLAN_CONTROL_VLAN_PROTOCOL_PKT_MASK: u32 = 0x0008_0000;
     pub const BCM_VLAN_PROTO_PKT_TOCPU_ENABLE: u32 = 0x0000_0001;
     pub const BCM_DBG_CNT_RIPD4: u32 = 0x0000_0001;
@@ -87,6 +89,7 @@ pub mod ffi {
 
 pub const BCM_SWITCH_HASH_L3: u32 = 134;
 pub const BCM_HASH_CRC16L_ARG: i32 = 3;
+pub const BCM_LINKSCAN_MODE_SW: i32 = 1;
 
 #[repr(C)]
 pub struct kcom_chan_t {
@@ -117,6 +120,7 @@ unsafe extern "C" {
     fn bcm_knet_kcom_msg_recv(handle: *mut c_void, msg: *mut c_void, bufsz: c_uint) -> c_int;
     fn bde_irq_mask_set(unit: c_int, addr: u32, mask: u32) -> c_int;
     fn bde_hw_unit_get(unit: c_int, inverse: c_int) -> c_int;
+    fn bcm_linkscan_mode_set(unit: c_int, port: ffi::bcm_port_t, mode: c_int) -> c_int;
     fn bcm_linkscan_enable_set(unit: c_int, us: c_int) -> c_int;
     fn bcm_linkscan_register(
         unit: c_int,
@@ -152,6 +156,17 @@ unsafe extern "C" {
     fn bcm_port_speed_get(unit: c_int, port: ffi::bcm_port_t, speed: *mut c_int) -> c_int;
     fn bcm_port_pause_set(unit: c_int, port: ffi::bcm_port_t, pause_tx: c_int, pause_rx: c_int) -> c_int;
     fn bcm_port_untagged_priority_set(unit: c_int, port: ffi::bcm_port_t, priority: c_int) -> c_int;
+    fn bcm_stat_custom_add(
+        unit: c_int,
+        port: ffi::bcm_port_t,
+        stat_type: u32,
+        trigger: u32,
+    ) -> c_int;
+    fn bcm_stat_custom_delete_all(
+        unit: c_int,
+        port: ffi::bcm_port_t,
+        stat_type: u32,
+    ) -> c_int;
 }
 
 #[cfg(feature = "openbcm")]
@@ -284,6 +299,9 @@ use std::fmt;
 #[cfg(feature = "openbcm")]
 use std::mem::MaybeUninit;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use crate::boards::{SdkInitOps, SdkStatOps, detect_board_from_sysfs};
 
 use crate::sflow::RawSampledPacket;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -300,10 +318,24 @@ use std::os::raw::{c_char, c_int, c_uint, c_void};
 #[cfg(feature = "openbcm")]
 use std::sync::Mutex;
 
+const BCM_E_PARAM: c_int = -4;
 const BCM_E_NOT_FOUND: c_int = -7;
 const BCM_E_EXISTS: c_int = -8;
 const BCM_E_BUSY: c_int = -10;
 const BCM_E_UNAVAIL: c_int = -16;
+
+// bcm_custom_stat_trigger_e enum values from OpenBCM sdk-6.5.27/include/bcm/stat.h
+pub const BCM_DBG_CNT_TRIG_RIPD4: u32 = 0;
+pub const BCM_DBG_CNT_TRIG_RIPD6: u32 = 4;
+pub const BCM_DBG_CNT_TRIG_RPORTD: u32 = 10;
+pub const BCM_DBG_CNT_TRIG_PDISC: u32 = 11;
+pub const BCM_DBG_CNT_TRIG_RFILDR: u32 = 13;
+pub const BCM_DBG_CNT_TRIG_RDROP: u32 = 15;
+pub const BCM_DBG_CNT_TRIG_RX_VLAN_MISMATCH: u32 = 115;
+pub const BCM_DBG_CNT_TRIG_RX_VLAN_MEMBER_MISMATCH: u32 = 116;
+pub const BCM_DBG_CNT_TRIG_RX_TPID_MISMATCH: u32 = 117;
+pub const BCM_DBG_CNT_TRIG_RX_PRIVATE_VLAN_MISMATCH: u32 = 118;
+pub const BCM_DBG_CNT_TRIG_RX_L3_TTL_ERROR: u32 = 148;
 
 #[cfg(feature = "openbcm")]
 #[unsafe(no_mangle)]
@@ -486,8 +518,8 @@ impl L2StationSpec {
     pub fn wildcard_arp(unit: i32, priority: i32) -> Self {
         Self {
             unit,
-            dst_mac: [0x00; 6],
-            dst_mac_mask: [0x00; 6],
+            dst_mac: [0xff; 6],
+            dst_mac_mask: [0xff; 6],
             vlan: 0,
             vlan_mask: 0,
             flags: ffi::BCM_L2_STATION_ARP_RARP,
@@ -581,12 +613,45 @@ pub trait DataplaneBackend {
     fn port_enable_set(&mut self, unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError>;
     fn stat_get(&mut self, unit: i32, port: LogicalPort, stat_id: u32) -> Result<u64, SdkError>;
     fn stat_custom_set(&mut self, unit: i32, port: i32, stat_id: u32, flags: u32) -> Result<bool, SdkError>;
+    fn stat_custom_delete_all(&mut self, unit: i32, port: i32, stat_id: u32) -> Result<bool, SdkError>;
+    fn stat_custom_add(&mut self, unit: i32, port: i32, stat_id: u32, trigger: u32) -> Result<bool, SdkError>;
     fn port_speed_mbps(&mut self, unit: i32, port: LogicalPort) -> Result<u32, SdkError>;
     fn port_link_up(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError>;
     fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError>;
     fn sync_linkscan_ports(&mut self, unit: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError>;
     fn stat_sync(&mut self) -> Result<(), SdkError>;
     fn set_port_sflow(&mut self, port: LogicalPort, ingress_rate: i32) -> Result<(), SdkError>;
+}
+
+impl<T: DataplaneBackend + ?Sized> SdkStatOps for T {
+    fn stat_custom_set(
+        &mut self,
+        unit: i32,
+        port: i32,
+        stat_id: u32,
+        flags: u32,
+    ) -> Result<bool, SdkError> {
+        DataplaneBackend::stat_custom_set(self, unit, port, stat_id, flags)
+    }
+
+    fn stat_custom_delete_all(
+        &mut self,
+        unit: i32,
+        port: i32,
+        stat_id: u32,
+    ) -> Result<bool, SdkError> {
+        DataplaneBackend::stat_custom_delete_all(self, unit, port, stat_id)
+    }
+
+    fn stat_custom_add(
+        &mut self,
+        unit: i32,
+        port: i32,
+        stat_id: u32,
+        trigger: u32,
+    ) -> Result<bool, SdkError> {
+        DataplaneBackend::stat_custom_add(self, unit, port, stat_id, trigger)
+    }
 }
 
 /// Cached per-port link state so linkscan skips redundant sysfs/ethtool syscalls.
@@ -732,6 +797,9 @@ impl BcmBackend {
             ("bcm_port_enable_set", ffi::bcm_port_enable_set as *const () as usize),
             ("bcm_stat_get", ffi::bcm_stat_get as *const () as usize),
             ("bcm_stat_custom_set", ffi::bcm_stat_custom_set as *const () as usize),
+            ("bcm_stat_custom_add", bcm_stat_custom_add as *const () as usize),
+            ("bcm_stat_custom_delete_all", bcm_stat_custom_delete_all as *const () as usize),
+            ("bcm_linkscan_mode_set", bcm_linkscan_mode_set as *const () as usize),
             ("bcm_linkscan_enable_set", bcm_linkscan_enable_set as *const () as usize),
             ("bcm_linkscan_register", bcm_linkscan_register as *const () as usize),
             ("bcm_stat_sync", bcm_stat_sync as *const () as usize),
@@ -913,10 +981,33 @@ impl DataplaneBackend for BcmBackend {
             }
             diag_init();
             cmdlist_init();
-            let rv = system_init(unit);
-            if rv < 0 {
-                return Err(SdkError::new("system_init", rv, format!("unit {}", unit)));
+        }
+        struct BcmSdkInitOps<'a> {
+            backend: &'a mut BcmBackend,
+            config_file: &'a str,
+        }
+        impl SdkInitOps for BcmSdkInitOps<'_> {
+            fn config_file(&self) -> &str {
+                self.config_file
             }
+            fn system_init(&mut self, unit: i32) -> Result<(), SdkError> {
+                let rv = unsafe { system_init(unit) };
+                if rv < 0 {
+                    return Err(SdkError::new("system_init", rv, format!("unit {}", unit)));
+                }
+                Ok(())
+            }
+            fn run_diag_cmd(&mut self, unit: i32, cmd: &str) -> Result<(), SdkError> {
+                self.backend.run_diag_cmd(unit, cmd)
+            }
+        }
+        let board = detect_board_from_sysfs();
+        let mut init_ops = BcmSdkInitOps {
+            backend: self,
+            config_file,
+        };
+        board.init_asic(unit, &mut init_ops)?;
+        unsafe {
             let mut stale_filters: Vec<c_int> = Vec::new();
             let ftrav_rv = bcm_knet_filter_traverse(
                 unit,
@@ -2524,6 +2615,36 @@ impl DataplaneBackend for BcmBackend {
         Ok(true)
     }
 
+    fn stat_custom_delete_all(&mut self, unit: i32, port: i32, stat_id: u32) -> Result<bool, SdkError> {
+        let rv = unsafe { bcm_stat_custom_delete_all(unit, port, stat_id) };
+        if rv == BCM_E_UNAVAIL || rv == BCM_E_NOT_FOUND {
+            return Ok(false);
+        }
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_stat_custom_delete_all",
+                rv,
+                format!("port={} stat={}", port, stat_id),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn stat_custom_add(&mut self, unit: i32, port: i32, stat_id: u32, trigger: u32) -> Result<bool, SdkError> {
+        let rv = unsafe { bcm_stat_custom_add(unit, port, stat_id, trigger) };
+        if rv == BCM_E_PARAM || rv == BCM_E_UNAVAIL {
+            return Ok(false);
+        }
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_stat_custom_add",
+                rv,
+                format!("port={} stat={} trigger={}", port, stat_id, trigger),
+            ));
+        }
+        Ok(true)
+    }
+
     fn port_speed_mbps(&mut self, unit: i32, port: LogicalPort) -> Result<u32, SdkError> {
         let mut speed: c_int = 0;
         let rv = unsafe { bcm_port_speed_get(unit, port.as_raw(), &mut speed) };
@@ -2556,6 +2677,16 @@ impl DataplaneBackend for BcmBackend {
         let rv = unsafe { bcm_linkscan_register(0, Some(linkscan_trampoline)) };
         if rv < 0 {
             return Err(SdkError::new("bcm_linkscan_register", rv, ""));
+        }
+        for (port, ifname) in port_map {
+            let mrv = unsafe { bcm_linkscan_mode_set(0, port.as_raw(), BCM_LINKSCAN_MODE_SW) };
+            if mrv < 0 {
+                return Err(SdkError::new(
+                    "bcm_linkscan_mode_set",
+                    mrv,
+                    format!("port={} ifname={}", port, ifname),
+                ));
+            }
         }
         let rv = unsafe { bcm_linkscan_enable_set(0, interval_us) };
         if rv < 0 {
@@ -2669,6 +2800,7 @@ pub struct DryRunBackend {
     pub sflow_filter_priority: Option<i32>,
     pub sflow_rx_registered: bool,
     pub stat_custom_configs: BTreeMap<(i32, u32), u32>,
+    pub stat_custom_triggers: BTreeMap<(i32, u32), Vec<u32>>,
     pub mock_stats: BTreeMap<(LogicalPort, u32), u64>,
     pub mock_port_speeds_mbps: BTreeMap<LogicalPort, u32>,
     pub mock_port_link_up: BTreeMap<LogicalPort, bool>,
@@ -3202,6 +3334,21 @@ impl DataplaneBackend for DryRunBackend {
         Ok(true)
     }
 
+    fn stat_custom_delete_all(&mut self, _unit: i32, port: i32, stat_id: u32) -> Result<bool, SdkError> {
+        self.stat_custom_triggers.remove(&(port, stat_id));
+        self.ops_log.push(format!("stat_custom_delete_all(port={}, stat={})", port, stat_id));
+        Ok(true)
+    }
+
+    fn stat_custom_add(&mut self, _unit: i32, port: i32, stat_id: u32, trigger: u32) -> Result<bool, SdkError> {
+        self.stat_custom_triggers
+            .entry((port, stat_id))
+            .or_default()
+            .push(trigger);
+        self.ops_log.push(format!("stat_custom_add(port={}, stat={}, trigger={})", port, stat_id, trigger));
+        Ok(true)
+    }
+
     fn port_speed_mbps(&mut self, _unit: i32, port: LogicalPort) -> Result<u32, SdkError> {
         Ok(*self.mock_port_speeds_mbps.get(&port).unwrap_or(&10_000))
     }
@@ -3244,7 +3391,7 @@ mod tests {
     #[test]
     fn verify_all_sdk_symbols_linked() {
         let syms = BcmBackend::symbol_table();
-        assert_eq!(syms.len(), 83);
+        assert_eq!(syms.len(), 86);
         for (name, addr) in syms {
             assert_ne!(addr, 0, "SDK symbol {} resolved to 0", name);
         }
@@ -3388,4 +3535,5 @@ mod tests {
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000 }));
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Down));
     }
+
 }

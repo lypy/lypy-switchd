@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::path::Path;
 
+use crate::boards::{ALL_BOARDS, SwitchBoard};
 use crate::config::RefConfig;
 use crate::netlink::{
     AddrInfo, BridgeVlanInfo, LinkInfo, LinkKind, NeighInfo, NetlinkEvent, NexthopInfo, RouteInfo,
@@ -191,6 +192,50 @@ impl VrfRegistry {
 pub const L2_STATION_PRIO_ROUTER_MAC: i32 = 100;
 pub const L2_STATION_PRIO_WILDCARD_ARP: i32 = 10;
 
+/// Adjust ingress drop counters for L3 TTL<=1 CPU-punted packets that hardware
+/// counts in both the drop/error registers and the dedicated custom Rx debug counter.
+pub fn adjust_l3_ttl_punt_drops(
+    rx_dropped: u64,
+    rx_dot1d_discards: u64,
+    rx_ip_discards: u64,
+    rx_ip_hdr_errors: u64,
+    rx_drop_ripd4: u64,
+    rx_drop_ripd6: u64,
+    l3_ttl_punts: u64,
+) -> (u64, u64, u64, u64, u64, u64) {
+    let adj_rx_dropped = rx_dropped.saturating_sub(l3_ttl_punts);
+    let adj_rx_dot1d_discards = rx_dot1d_discards.saturating_sub(l3_ttl_punts);
+    let ripd_sum = u128::from(rx_drop_ripd4) + u128::from(rx_drop_ripd6);
+    let (ttl_v4, ttl_v6) = if l3_ttl_punts == 0 || ripd_sum == 0 {
+        (0, 0)
+    } else if u128::from(l3_ttl_punts) >= ripd_sum {
+        (rx_drop_ripd4, rx_drop_ripd6)
+    } else if rx_drop_ripd6 == 0 {
+        (l3_ttl_punts.min(rx_drop_ripd4), 0)
+    } else if rx_drop_ripd4 == 0 {
+        (0, l3_ttl_punts.min(rx_drop_ripd6))
+    } else {
+        let mut v4 = ((u128::from(l3_ttl_punts) * u128::from(rx_drop_ripd4)) / ripd_sum) as u64;
+        v4 = v4.min(rx_drop_ripd4);
+        let v6 = (l3_ttl_punts - v4).min(rx_drop_ripd6);
+        let rem = l3_ttl_punts - v4 - v6;
+        v4 = (v4 + rem).min(rx_drop_ripd4);
+        (v4, v6)
+    };
+    let adj_ripd4 = rx_drop_ripd4.saturating_sub(ttl_v4);
+    let adj_ripd6 = rx_drop_ripd6.saturating_sub(ttl_v6);
+    let adj_ip_hdr_errors = rx_ip_hdr_errors.saturating_sub(ttl_v4);
+    let adj_ip_discards = rx_ip_discards.saturating_sub(ttl_v4);
+    (
+        adj_rx_dropped,
+        adj_rx_dot1d_discards,
+        adj_ip_discards,
+        adj_ip_hdr_errors,
+        adj_ripd4,
+        adj_ripd6,
+    )
+}
+
 pub struct SwitchReconciler {
     pub unit: i32,
     pub base_mac: UnicastMac,
@@ -215,6 +260,8 @@ pub struct SwitchReconciler {
     pub adjacencies: BTreeMap<(String, IpAddr), (DynamicEgressId, UnicastMac, LogicalPort)>,
     pub ecmp_groups: BTreeMap<EcmpPaths, EcmpGroupId>,
     pub station_macs: BTreeSet<UnicastMac>,
+    pub board: &'static dyn SwitchBoard,
+    pub needs_underlay_l2_station: bool,
     pub l2_cache_macs: BTreeMap<UnicastMac, i32>,
     pub tc_acl_entries: BTreeMap<(i32, u16, u32), InstalledTcAcl>,
     pub pending_tc_filters: BTreeMap<(i32, u16, u32), TcFlowerFilter>,
@@ -227,7 +274,7 @@ pub struct SwitchReconciler {
     subif_vid_alloc: SubifVidAllocator,
     next_rif_id: i32,
     egress_alloc: DynamicEgressAllocator,
-    ecmp_alloc: EcmpGroupAllocator,
+    pub(crate) ecmp_alloc: EcmpGroupAllocator,
 }
 
 impl SwitchReconciler {
@@ -262,6 +309,8 @@ impl SwitchReconciler {
             adjacencies: BTreeMap::new(),
             ecmp_groups: BTreeMap::new(),
             station_macs: BTreeSet::new(),
+            board: ALL_BOARDS[0],
+            needs_underlay_l2_station: false,
             l2_cache_macs: BTreeMap::new(),
             tc_acl_entries: BTreeMap::new(),
             pending_tc_filters: BTreeMap::new(),
@@ -355,16 +404,26 @@ impl SwitchReconciler {
         Ok(gid)
     }
 
-    fn ensure_station_mac<B: DataplaneBackend>(
+    pub(crate) fn ensure_station_mac<B: DataplaneBackend>(
         &mut self,
         backend: &mut B,
         mac: UnicastMac,
     ) -> Result<(), SdkError> {
         if self.station_macs.insert(mac) {
+            let overlay_flags =
+                ffi::BCM_L2_STATION_IPV4 | ffi::BCM_L2_STATION_IPV6 | ffi::BCM_L2_STATION_ARP_RARP;
+            if self.needs_underlay_l2_station {
+                backend.l2_station_add(&L2StationSpec::exact(
+                    self.unit,
+                    mac,
+                    overlay_flags | ffi::BCM_L2_STATION_UNDERLAY,
+                    L2_STATION_PRIO_ROUTER_MAC,
+                ))?;
+            }
             backend.l2_station_add(&L2StationSpec::exact(
                 self.unit,
                 mac,
-                ffi::BCM_L2_STATION_IPV4 | ffi::BCM_L2_STATION_IPV6 | ffi::BCM_L2_STATION_ARP_RARP,
+                overlay_flags,
                 L2_STATION_PRIO_ROUTER_MAC,
             ))?;
         }
@@ -388,6 +447,13 @@ impl SwitchReconciler {
         bcm_config_path: &str,
     ) -> Result<(), SdkError> {
         self.report.config_bcm_count = cfg.bcm_params.len();
+        let board = cfg.board();
+        self.board = board;
+        self.needs_underlay_l2_station = board.needs_underlay_l2_station();
+        let ecmp_params = board.ecmp_allocator_params();
+        self.ecmp_alloc
+            .configure(ecmp_params.base_id, ecmp_params.step)
+            .map_err(|e| SdkError::new("alloc_ecmp_id", -4, e))?;
         backend.init_asic(self.unit, bcm_config_path)?;
         backend.rx_start(self.unit)?;
 
@@ -432,31 +498,15 @@ impl SwitchReconciler {
         ] {
             let applied = backend.switch_control_set(self.unit, ctrl, 1)?;
             if !applied {
-                eprintln!("INFO: switch_control {} unavailable on TH1 (skipped)", name);
+                eprintln!("INFO: switch_control {} unavailable on ASIC (skipped)", name);
             }
         }
 
-        // Configure per-stage IPIPE debug drop counters globally (port = -1).
+        // Configure per-stage IPIPE debug drop counters.
         // RDBGC0 (BCM_DBG_CNT_DROP -> snmpIfInDiscards) and RDBGC1..2 (IMBP/RIMDR)
         // are owned/reserved by OpenBCM; RDISC is already exposed via snmpEtherStatsDropEvents.
         // That gives 6 free customer slots RDBGC3..8 to isolate RIPD4, RIPD6, VLANDR, RDROP, and RFILDR.
-        for (name, stat_id, flags) in [
-            ("RDBGC3:RIPD4", ffi::bcm_stat_val_e_snmpBcmCustomReceive3, ffi::BCM_DBG_CNT_RIPD4),
-            ("RDBGC4:RIPD6", ffi::bcm_stat_val_e_snmpBcmCustomReceive4, ffi::BCM_DBG_CNT_RIPD6),
-            ("RDBGC5:VLANDR", ffi::bcm_stat_val_e_snmpBcmCustomReceive5, ffi::BCM_DBG_CNT_VLANDR),
-            ("RDBGC6:RDROP", ffi::bcm_stat_val_e_snmpBcmCustomReceive6, ffi::BCM_DBG_CNT_RDROP),
-            ("RDBGC7:RFILDR", ffi::bcm_stat_val_e_snmpBcmCustomReceive7, ffi::BCM_DBG_CNT_RFILDR),
-            (
-                "RDBGC8:RPORTD|PDISC",
-                ffi::bcm_stat_val_e_snmpBcmCustomReceive8,
-                ffi::BCM_DBG_CNT_RPORTD | ffi::BCM_DBG_CNT_PDISC,
-            ),
-        ] {
-            let applied = backend.stat_custom_set(self.unit, -1, stat_id, flags)?;
-            if !applied {
-                eprintln!("INFO: stat_custom {} unavailable (skipped)", name);
-            }
-        }
+        board.configure_drop_counters(self.unit, backend)?;
 
         // Static egress trap objects 100002..100003 on TrapVid (3600)
         self.ensure_vlan(backend, HwVlan::Trap(TrapVid))?;
@@ -465,13 +515,15 @@ impl SwitchReconciler {
         // Seed global default VRF 0 (with fe80::/64 and ff00::/8 CPU traps)
         self.vrf_registry.seed_default(backend, self.unit, &mut self.report)?;
 
-        // Global lower-priority wildcard ARP_RARP station entry so broadcast ARP requests
-        // terminate into L3 (TPA lookup in L3_DEFIP) without shadowing higher-priority
-        // exact router MAC entries for unicast IPv4/IPv6 routing.
-        backend.l2_station_add(&L2StationSpec::wildcard_arp(
-            self.unit,
-            L2_STATION_PRIO_WILDCARD_ARP,
-        ))?;
+        // On boards that require an ARP station entry, install a lower-priority exact
+        // broadcast ARP_RARP entry (ff:ff:ff:ff:ff:ff) so broadcast ARP requests terminate
+        // into L3 without ever matching unicast L2 frames.
+        if board.install_broadcast_arp_station() {
+            backend.l2_station_add(&L2StationSpec::wildcard_arp(
+                self.unit,
+                L2_STATION_PRIO_WILDCARD_ARP,
+            ))?;
+        }
 
         // Configure each front-panel port with dedicated internal PVID (3601..=3730) and KNET netif/filter
         self.created_vlans.insert(BridgeVid::VLAN_1.as_u16());
@@ -1969,7 +2021,7 @@ impl SwitchReconciler {
         Ok(())
     }
 
-    fn ensure_ecmp_group<B: DataplaneBackend>(
+    pub(crate) fn ensure_ecmp_group<B: DataplaneBackend>(
         &mut self,
         backend: &mut B,
         paths: EcmpPaths,
@@ -2401,13 +2453,34 @@ impl SwitchReconciler {
             let rx_drop_rportd_pdisc = backend
                 .stat_get(self.unit, port, ffi::bcm_stat_val_e_snmpBcmCustomReceive8)
                 .unwrap_or(0);
+            let rx_l3_ttl_punts = self
+                .board
+                .l3_ttl_punt_stat_id()
+                .and_then(|stat_id| backend.stat_get(self.unit, port, stat_id).ok())
+                .unwrap_or(0);
+            let (
+                rx_dropped,
+                rx_dot1d_discards,
+                rx_ip_discards,
+                rx_ip_hdr_errors,
+                rx_drop_ripd4,
+                rx_drop_ripd6,
+            ) = adjust_l3_ttl_punt_drops(
+                rx_dropped,
+                rx_dot1d_discards,
+                rx_ip_discards,
+                rx_ip_hdr_errors,
+                rx_drop_ripd4,
+                rx_drop_ripd6,
+                rx_l3_ttl_punts,
+            );
             let oper_up = backend.port_link_up(self.unit, port).unwrap_or(false);
             let speed_mbps = backend.port_speed_mbps(self.unit, port).unwrap_or(0);
             let rx_packets = rx_ucast.saturating_add(rx_nucast);
             let tx_packets = tx_ucast.saturating_add(tx_nucast);
             let comma = if idx + 1 < total { "," } else { "" };
             json.push_str(&format!(
-                "  \"{}\": {{\"rx_bytes\":{},\"tx_bytes\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_multicast\":{},\"tx_multicast\":{},\"rx_dropped\":{},\"tx_dropped\":{},\"rx_errors\":{},\"tx_errors\":{},\"rx_dot1d_discards\":{},\"rx_ip_discards\":{},\"rx_ip_hdr_errors\":{},\"rx_drop_events\":{},\"rx_drop_ripd4\":{},\"rx_drop_ripd6\":{},\"rx_drop_vlandr\":{},\"rx_drop_rdrop\":{},\"rx_drop_rfildr\":{},\"rx_drop_rportd_pdisc\":{},\"oper_up\":{},\"speed_mbps\":{}}}{}\n",
+                "  \"{}\": {{\"rx_bytes\":{},\"tx_bytes\":{},\"rx_packets\":{},\"tx_packets\":{},\"rx_multicast\":{},\"tx_multicast\":{},\"rx_dropped\":{},\"tx_dropped\":{},\"rx_errors\":{},\"tx_errors\":{},\"rx_dot1d_discards\":{},\"rx_ip_discards\":{},\"rx_ip_hdr_errors\":{},\"rx_drop_events\":{},\"rx_drop_ripd4\":{},\"rx_drop_ripd6\":{},\"rx_drop_vlandr\":{},\"rx_drop_rdrop\":{},\"rx_drop_rfildr\":{},\"rx_drop_rportd_pdisc\":{},\"rx_l3_ttl_punts\":{},\"oper_up\":{},\"speed_mbps\":{}}}{}\n",
                 ifname,
                 rx_bytes,
                 tx_bytes,
@@ -2429,6 +2502,7 @@ impl SwitchReconciler {
                 rx_drop_rdrop,
                 rx_drop_rfildr,
                 rx_drop_rportd_pdisc,
+                rx_l3_ttl_punts,
                 oper_up,
                 speed_mbps,
                 comma
@@ -2761,7 +2835,13 @@ impl SwitchReconciler {
             let in_ucast = stat(backend, ffi::bcm_stat_val_e_snmpIfInUcastPkts) as u32;
             let in_mcast = stat(backend, ffi::bcm_stat_val_e_snmpIfInMulticastPkts) as u32;
             let in_bcast = stat(backend, ffi::bcm_stat_val_e_snmpIfInBroadcastPkts) as u32;
-            let in_discards = stat(backend, ffi::bcm_stat_val_e_snmpIfInDiscards) as u32;
+            let raw_in_discards = stat(backend, ffi::bcm_stat_val_e_snmpIfInDiscards);
+            let l3_ttl_punts = self
+                .board
+                .l3_ttl_punt_stat_id()
+                .map(|stat_id| stat(backend, stat_id))
+                .unwrap_or(0);
+            let in_discards = raw_in_discards.saturating_sub(l3_ttl_punts) as u32;
             let in_errors = stat(backend, ffi::bcm_stat_val_e_snmpIfInErrors) as u32;
             let out_octets = stat(backend, ffi::bcm_stat_val_e_snmpIfOutOctets);
             let out_ucast = stat(backend, ffi::bcm_stat_val_e_snmpIfOutUcastPkts) as u32;
@@ -3865,6 +3945,7 @@ mod tests {
             "\"rx_drop_rdrop\":",
             "\"rx_drop_rfildr\":",
             "\"rx_drop_rportd_pdisc\":",
+            "\"rx_l3_ttl_punts\":",
             "\"oper_up\":true",
             "\"oper_up\":false",
             "\"speed_mbps\":100000",
@@ -4063,9 +4144,9 @@ mod tests {
         let wildcard = dry
             .l2_stations
             .iter()
-            .find(|s| s.dst_mac == [0; 6] && s.dst_mac_mask == [0; 6])
+            .find(|s| s.dst_mac == [0xff; 6] && s.dst_mac_mask == [0xff; 6])
             .cloned()
-            .expect("wildcard ARP station entry installed during bootstrap");
+            .expect("broadcast ARP station entry installed during bootstrap");
         assert_eq!(wildcard.flags, ffi::BCM_L2_STATION_ARP_RARP);
         assert_eq!(wildcard.priority, L2_STATION_PRIO_WILDCARD_ARP);
 
@@ -4103,21 +4184,43 @@ mod tests {
         )
         .unwrap();
 
-        let exact = dry
+        let exact_matches: Vec<_> = dry
             .l2_stations
             .iter()
-            .find(|s| s.dst_mac == router_mac.as_bytes() && s.dst_mac_mask == [0xff; 6])
-            .expect("exact router MAC station entry installed");
+            .filter(|s| s.dst_mac == router_mac.as_bytes() && s.dst_mac_mask == [0xff; 6])
+            .collect();
+        assert_eq!(exact_matches.len(), 1);
+        let exact = exact_matches[0];
         assert_eq!(
             exact.flags,
             ffi::BCM_L2_STATION_IPV4 | ffi::BCM_L2_STATION_IPV6 | ffi::BCM_L2_STATION_ARP_RARP
         );
         assert!(
             exact.priority > wildcard.priority,
-            "exact router MAC prio ({}) must exceed wildcard ARP prio ({})",
+            "exact router MAC prio ({}) must exceed broadcast ARP prio ({})",
             exact.priority,
             wildcard.priority
         );
+    }
+
+    #[test]
+    fn my_station_tcam_underlay_capable_board_skips_broadcast_arp_and_programs_both_tables() {
+        let mut cfg = sample_cfg();
+        cfg.bcm_params.insert("riot_enable".to_string(), "1".to_string());
+        cfg.bcm_params.insert("l3_ecmp_levels".to_string(), "2".to_string());
+
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &cfg, "/etc/lypy-switchd/config.bcm").unwrap();
+        assert!(dry.l2_stations.is_empty());
+
+        let router_mac = UnicastMac::try_new([0x02, 0x00, 0x00, 0x00, 0x02, 0x7b]).unwrap();
+        rec.ensure_station_mac(&mut dry, router_mac).unwrap();
+        let base_flags =
+            ffi::BCM_L2_STATION_IPV4 | ffi::BCM_L2_STATION_IPV6 | ffi::BCM_L2_STATION_ARP_RARP;
+        assert_eq!(dry.l2_stations.len(), 2);
+        assert_eq!(dry.l2_stations[0].flags, base_flags | ffi::BCM_L2_STATION_UNDERLAY);
+        assert_eq!(dry.l2_stations[1].flags, base_flags);
     }
 
     #[test]
@@ -5272,5 +5375,171 @@ mod tests {
         };
         rec.apply_event(&mut dry, NetlinkEvent::TcFlowerAdd(f_bad)).unwrap();
         assert!(!rec.tc_acl_entries.contains_key(&(7, 101, 1)));
+    }
+
+    #[test]
+    fn adjust_l3_ttl_punt_drops_handles_zero_exact_split_and_poll_races() {
+        assert_eq!(
+            adjust_l3_ttl_punt_drops(100, 100, 30, 30, 30, 40, 0),
+            (100, 100, 30, 30, 30, 40)
+        );
+        assert_eq!(
+            adjust_l3_ttl_punt_drops(50, 50, 10, 10, 0, 0, 12),
+            (38, 38, 10, 10, 0, 0)
+        );
+        assert_eq!(
+            adjust_l3_ttl_punt_drops(150, 150, 40, 40, 40, 60, 100),
+            (50, 50, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            adjust_l3_ttl_punt_drops(100, 100, 100, 100, 100, 0, 40),
+            (60, 60, 60, 60, 60, 0)
+        );
+        assert_eq!(
+            adjust_l3_ttl_punt_drops(100, 100, 5, 5, 0, 100, 40),
+            (60, 60, 5, 5, 0, 60)
+        );
+        for (r4, r6, punts) in [(100, 50, 90), (7, 11, 13), (1, 10, 10), (10, 1, 10), (13, 17, 1)] {
+            let (d, d1d, ipd, iph, a4, a6) =
+                adjust_l3_ttl_punt_drops(200, 200, 150, 150, r4, r6, punts);
+            assert_eq!(d, 200 - punts);
+            assert_eq!(d1d, 200 - punts);
+            assert_eq!(a4 + a6, (r4 + r6) - punts, "sum invariant failed for ({}, {}, {})", r4, r6, punts);
+            assert!(a4 <= r4 && a6 <= r6);
+            let ttl_v4 = r4 - a4;
+            assert_eq!(ipd, 150 - ttl_v4);
+            assert_eq!(iph, 150 - ttl_v4);
+        }
+        assert_eq!(
+            adjust_l3_ttl_punt_drops(8, 8, 2, 2, 3, 4, 10),
+            (0, 0, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn poll_port_stats_and_sflow_subtract_l3_ttl_punts_when_board_exposes_counter() {
+        use crate::boards::{BoardCageWiring, ChassisHwState, EcmpAllocatorParams, SdkInitOps, SdkStatOps};
+        use crate::config::{DevlinkConfig, PortEntry};
+        use std::path::PathBuf;
+
+        struct CustomTtlPuntBoard;
+        impl SwitchBoard for CustomTtlPuntBoard {
+            fn id(&self) -> &'static str { ALL_BOARDS[0].id() }
+            fn name(&self) -> &'static str { ALL_BOARDS[0].name() }
+            fn pci_device_id(&self) -> u16 { ALL_BOARDS[0].pci_device_id() }
+            fn matches_sysfs_at(&self, sysfs_root: &Path) -> bool { ALL_BOARDS[0].matches_sysfs_at(sysfs_root) }
+            fn matches_config_bcm(&self, raw: &str) -> bool { ALL_BOARDS[0].matches_config_bcm(raw) }
+            fn cages(&self) -> &'static [BoardCageWiring] { ALL_BOARDS[0].cages() }
+            fn non_port_valid_bits(&self) -> &'static [u16] { ALL_BOARDS[0].non_port_valid_bits() }
+            fn render_bcm_config(&self, base_bcm: &str, devlink: &DevlinkConfig) -> Result<String, String> {
+                ALL_BOARDS[0].render_bcm_config(base_bcm, devlink)
+            }
+            fn render_bcm_config_and_porttab(
+                &self,
+                base_bcm: &str,
+                devlink: &DevlinkConfig,
+            ) -> Result<(String, Vec<PortEntry>), String> {
+                ALL_BOARDS[0].render_bcm_config_and_porttab(base_bcm, devlink)
+            }
+            fn init_asic(&self, unit: i32, ops: &mut dyn SdkInitOps) -> Result<(), SdkError> {
+                ALL_BOARDS[0].init_asic(unit, ops)
+            }
+            fn configure_drop_counters(&self, unit: i32, ops: &mut dyn SdkStatOps) -> Result<(), SdkError> {
+                ALL_BOARDS[0].configure_drop_counters(unit, ops)
+            }
+            fn l3_ttl_punt_stat_id(&self) -> Option<u32> {
+                Some(ffi::bcm_stat_val_e_snmpBcmCustomReceive9)
+            }
+            fn ecmp_allocator_params(&self) -> EcmpAllocatorParams { ALL_BOARDS[0].ecmp_allocator_params() }
+            fn onie_eeprom_paths(&self) -> &'static [&'static str] { ALL_BOARDS[0].onie_eeprom_paths() }
+            fn qsfp_eeprom_path_at(&self, sysfs_root: &Path, runtime_dir: Option<&Path>, cage: u8) -> PathBuf {
+                ALL_BOARDS[0].qsfp_eeprom_path_at(sysfs_root, runtime_dir, cage)
+            }
+            fn init_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String> {
+                ALL_BOARDS[0].init_chassis_hw(state)
+            }
+            fn poll_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String> {
+                ALL_BOARDS[0].poll_chassis_hw(state)
+            }
+        }
+        static TEST_TTL_BOARD: CustomTtlPuntBoard = CustomTtlPuntBoard;
+
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &sample_cfg(), "/etc/lypy-switchd/config.bcm").unwrap();
+        rec.apply_event(
+            &mut dry,
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 50,
+                ifname: "swp30s1".to_string(),
+                mac: Some(UnicastMac::try_new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]).unwrap()),
+                mtu: 9000,
+                flags: 1,
+                link_ifname: None,
+                master_ifname: None,
+                kind: LinkKind::Physical,
+                vlan_id: None,
+                vrf_table: None,
+            }),
+        )
+        .unwrap();
+
+        let p123 = lp(123);
+        dry.mock_stats.insert((p123, ffi::bcm_stat_val_e_snmpIfInDiscards), 150);
+        dry.mock_stats.insert((p123, ffi::bcm_stat_val_e_snmpDot1dPortInDiscards), 150);
+        dry.mock_stats.insert((p123, ffi::bcm_stat_val_e_snmpIpInDiscards), 80);
+        dry.mock_stats.insert((p123, ffi::bcm_stat_val_e_snmpIpInHdrErrors), 80);
+        dry.mock_stats.insert((p123, ffi::bcm_stat_val_e_snmpBcmCustomReceive3), 80);
+        dry.mock_stats.insert((p123, ffi::bcm_stat_val_e_snmpBcmCustomReceive4), 40);
+        dry.mock_stats.insert((p123, ffi::bcm_stat_val_e_snmpBcmCustomReceive9), 90);
+
+        let base_default = std::env::temp_dir().join(format!(
+            "lypy-switchd-ttl-default-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_default);
+        let json_def = base_default.join("port-stats.json");
+        let proc_def = base_default.join("proc/net/dev");
+        rec.poll_and_write_port_stats_with_proc_dev(&mut dry, &json_def, &proc_def)
+            .unwrap();
+        let def_txt = fs::read_to_string(&json_def).unwrap();
+        assert!(def_txt.contains(r#""rx_dropped":150"#));
+        assert!(def_txt.contains(r#""rx_l3_ttl_punts":0"#));
+        let snaps_def = rec.collect_sflow_counters(&mut dry).unwrap();
+        let snap_def = snaps_def.iter().find(|s| s.ifindex == 50).unwrap();
+        assert_eq!(snap_def.in_discards, 150);
+        let _ = fs::remove_dir_all(&base_default);
+
+        rec.board = &TEST_TTL_BOARD;
+        let base_adj = std::env::temp_dir().join(format!(
+            "lypy-switchd-ttl-adj-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_adj);
+        let json_adj = base_adj.join("port-stats.json");
+        let proc_adj = base_adj.join("proc/net/dev");
+        rec.poll_and_write_port_stats_with_proc_dev(&mut dry, &json_adj, &proc_adj)
+            .unwrap();
+        let adj_txt = fs::read_to_string(&json_adj).unwrap();
+        for expected in [
+            r#""rx_dropped":60"#,
+            r#""rx_dot1d_discards":60"#,
+            r#""rx_ip_discards":20"#,
+            r#""rx_ip_hdr_errors":20"#,
+            r#""rx_drop_ripd4":20"#,
+            r#""rx_drop_ripd6":10"#,
+            r#""rx_l3_ttl_punts":90"#,
+        ] {
+            assert!(adj_txt.contains(expected), "missing {} in {}", expected, adj_txt);
+        }
+        let proc_txt = fs::read_to_string(&proc_adj).unwrap();
+        let row = proc_txt.lines().find(|l| l.contains("swp30s1:")).unwrap();
+        let cols: Vec<&str> = row.split_once(':').unwrap().1.split_whitespace().collect();
+        assert_eq!(cols[3], "60", "proc/net/dev rx drop column must be adjusted: {:?}", cols);
+
+        let snaps_adj = rec.collect_sflow_counters(&mut dry).unwrap();
+        let snap_adj = snaps_adj.iter().find(|s| s.ifindex == 50).unwrap();
+        assert_eq!(snap_adj.in_discards, 60);
+        let _ = fs::remove_dir_all(&base_adj);
     }
 }
