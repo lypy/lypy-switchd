@@ -1,6 +1,7 @@
 //! Built-in Tomahawk 1 ASIC Control-Plane Policing (CoPP), RFC 6890 wire source martians,
 //! and stateless `tc flower` wire transit ACL lowering and validation (`--check-tc`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -39,6 +40,9 @@ pub enum CoppMatch {
         addr: [u8; 4],
         prefix_len: u8,
     },
+    Ipv4IcmpType {
+        icmp_type: u8,
+    },
     Ipv6Proto {
         proto: u8,
         l4_src_port: Option<u16>,
@@ -65,8 +69,8 @@ pub struct BuiltinCoppRule {
 }
 
 /// Priority base for built-in RFC 6890 wire source martians, permanently above the
-/// maximum `TcFlowerFilter::hw_priority()` (`(65_535 << 8) = 16_776_960`).
-pub const BUILTIN_MARTIAN_PRIORITY_BASE: i32 = 20_000_000;
+/// maximum `TcFlowerFilter::hw_priority()` (`(65_535 << 12) + 4096 = 268_435_456`).
+pub const BUILTIN_MARTIAN_PRIORITY_BASE: i32 = 300_000_000;
 
 /// Switch-wide RFC 6890 invalid wire source prefixes installed above all `tc` wire ACLs
 /// in GID 2 (IpType = Ipv4Any) and GID 3 (IpType = Ipv6).
@@ -88,7 +92,7 @@ pub const BUILTIN_IPV6_SOURCE_MARTIANS: [([u16; 8], u8); 3] = [
 /// - GID 4 (`ControlPlane`): `IpType = Ipv4Any` or `IpType = Ipv6` only
 /// - GID 5 (`L2Ebtables`): `IpType = NonIp` only
 /// Every rule is qualified on `DstPort = 0, DstTrunk = 0` (`cpu_dest_only = true`).
-pub const BUILTIN_COPP_DEFAULTS: [BuiltinCoppRule; 29] = [
+pub const BUILTIN_COPP_DEFAULTS: [BuiltinCoppRule; 31] = [
     // CoS 7: BGP (both dport 179 and active-open peer sport 179) and BFD (3784, 4784)
     BuiltinCoppRule {
         name: "bgp-v4-dst",
@@ -357,7 +361,27 @@ pub const BUILTIN_COPP_DEFAULTS: [BuiltinCoppRule; 29] = [
         rate_pps: 100,
         burst_pkts: 100,
     },
-    // CoS 2: Host-destined ICMPv4 and non-NDP ICMPv6
+    // CoS 3: Host PMTUD (ICMPv4 Dest Unreachable / Frag Needed type 3, ICMPv6 Packet Too Big type 2)
+    // separated from CoS 2 Echo Request 100 pps bucket so ping floods cannot break PMTUD
+    BuiltinCoppRule {
+        name: "pmtud-icmpv4-unreach",
+        entry_prio: 760,
+        scope: CpuDestScope::LocalHostIp,
+        matcher: CoppMatch::Ipv4IcmpType { icmp_type: 3 },
+        cos_queue: 3,
+        rate_pps: 500,
+        burst_pkts: 500,
+    },
+    BuiltinCoppRule {
+        name: "pmtud-icmpv6-ptb",
+        entry_prio: 759,
+        scope: CpuDestScope::LocalHostIp,
+        matcher: CoppMatch::Ipv6IcmpType { icmp_type: 2 },
+        cos_queue: 3,
+        rate_pps: 500,
+        burst_pkts: 500,
+    },
+    // CoS 2: Host-destined ICMPv4 and non-NDP/non-PTB ICMPv6
     BuiltinCoppRule {
         name: "icmpv4-host",
         entry_prio: 750,
@@ -456,10 +480,12 @@ pub const BUILTIN_COPP_NONIP_CATCHALL: BuiltinCoppRule = BuiltinCoppRule {
     burst_pkts: 100,
 };
 
-/// StageEgress CPU CoPP queue ceilings (`GID 6`, `OutPort = 0`, `CpuQueue = 0..=7`).
+/// StageEgress CPU CoPP queue ceilings (`GID 6`, `OutPort = 0`, `CpuQueue = 0..=8`).
+/// Queue 8 carries dedicated sFlow sampled frames (`bcmRxReasonSampleSource`).
 /// Operates identically across IPv4, IPv6, and NonIp frames because ingress CoPP already
 /// assigns `CosQCpuNew` before egress queueing.
-pub const BUILTIN_EGRESS_COPP_QUEUES: [(u8, u32, u32); 8] = [
+pub const BUILTIN_EGRESS_COPP_QUEUES: [(u8, u32, u32); 9] = [
+    (8, 5000, 1000),
     (7, 2000, 2000),
     (6, 2000, 2000),
     (5, 2000, 2000),
@@ -570,6 +596,19 @@ fn copp_rule_to_field_rule(r: &BuiltinCoppRule) -> FieldRule {
             l4_src_port: None,
             l4_dst_port: None,
             icmp_type_code: None,
+            action,
+        },
+        CoppMatch::Ipv4IcmpType { icmp_type } => FieldRule::ControlPlane {
+            in_port: None,
+            ip_type: Some(FieldIpType::Ipv4Any),
+            cpu_dest_only: true,
+            dst_class_l3,
+            my_station_hit,
+            dst_ip: None,
+            ip_proto: Some(1),
+            l4_src_port: None,
+            l4_dst_port: None,
+            icmp_type_code: Some(((u16::from(icmp_type)) << 8, 0xff00)),
             action,
         },
         CoppMatch::Ipv6Proto {
@@ -715,6 +754,22 @@ pub fn builtin_copp_field_entries(unit: i32) -> Vec<FieldEntrySpec> {
         next_eid += 1;
     }
 
+    // Catch-all StageEgress CPU CoPP ceiling covering any unmapped CPU queues (8..=47).
+    out.push(FieldEntrySpec {
+        unit,
+        entry_id: next_eid,
+        priority: 1,
+        rule: FieldRule::EgressCpuCopp {
+            cpu_queue: None,
+            action: FieldActionKind::Police {
+                policer: PolicerSpec::new(400, Some(100))
+                    .expect("builtin egress CoPP catch-all rate_pps must be non-zero"),
+                class_id: None,
+            },
+        },
+        description: "builtin-egress-copp-catchall".to_string(),
+    });
+
     out
 }
 
@@ -738,6 +793,12 @@ pub fn tc_flower_to_field_rule(
     }
     if in_port.is_none() && forwarding_vlan.is_none() {
         return Err("tc flower rule must bind to a physical port or forwarding VLAN".to_string());
+    }
+    if let (Some(fvid), Some(fwd_vid)) = (filter.vlan_id, forwarding_vlan) {
+        return Err(format!(
+            "refusing to override forwarding VLAN {} with tc flower vlan_id {} (QinQ / BridgeSvi bypass)",
+            fwd_vid, fvid
+        ));
     }
     let effective_vlan = filter.vlan_id.or(forwarding_vlan);
     let action = match filter.action {
@@ -853,23 +914,67 @@ fn parse_tc_ip_proto(s: &str) -> Result<u8, String> {
     }
 }
 
-fn parse_u32_auto(s: &str) -> Result<u32, String> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex u32: {}", s))
-    } else {
-        s.parse::<u32>().map_err(|_| format!("invalid u32: {}", s))
+fn parse_tc_handle_hex(s: &str) -> Result<u32, String> {
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if hex.is_empty() {
+        return Err(format!("invalid hex handle: {}", s));
     }
+    u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex handle: {}", s))
+}
+
+fn preprocess_tc_batch_lines(text: &str) -> Vec<(usize, String)> {
+    let mut logical_lines = Vec::new();
+    let mut current = String::new();
+    let mut start_line = 0usize;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let without_comment = raw_line.split('#').next().unwrap_or("");
+        let trimmed_end = without_comment.trim_end();
+        if current.is_empty() {
+            if trimmed_end.trim().is_empty() {
+                continue;
+            }
+            start_line = line_no;
+        }
+        if let Some(prefix) = trimmed_end.strip_suffix('\\') {
+            let seg = prefix.trim();
+            if !seg.is_empty() {
+                if !current.is_empty() {
+                    current.push(' ');
+                }
+                current.push_str(seg);
+            }
+        } else {
+            let seg = trimmed_end.trim();
+            if !seg.is_empty() {
+                if !current.is_empty() {
+                    current.push(' ');
+                }
+                current.push_str(seg);
+            }
+            let finished = std::mem::take(&mut current);
+            if !finished.trim().is_empty() {
+                logical_lines.push((start_line, finished));
+            }
+        }
+    }
+    if !current.trim().is_empty() {
+        logical_lines.push((start_line, current));
+    }
+    logical_lines
 }
 
 /// Strictly parse and validate a `/etc/network/tc.batch` file against the Tomahawk 1 IFP offload subset.
 pub fn parse_tc_batch_text(text: &str) -> Result<Vec<TcBatchEntry>, String> {
     let mut entries = Vec::new();
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line_no = line_idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    let mut seen_keys: BTreeMap<(String, u32, u16, u32), usize> = BTreeMap::new();
+    let mut seen_hw_prios: BTreeMap<(String, i32), (usize, u16, u32)> = BTreeMap::new();
+
+    for (line_no, line) in preprocess_tc_batch_lines(text) {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.len() < 8 || tokens[0] != "filter" || (tokens[1] != "add" && tokens[1] != "replace") {
             return Err(format!(
@@ -920,7 +1025,7 @@ pub fn parse_tc_batch_text(text: &str) -> Result<Vec<TcBatchEntry>, String> {
                 }
                 "handle" if i + 1 < tokens.len() => {
                     handle = Some(
-                        parse_u32_auto(tokens[i + 1])
+                        parse_tc_handle_hex(tokens[i + 1])
                             .map_err(|e| format!("line {}: {}", line_no, e))?,
                     );
                     i += 2;
@@ -948,12 +1053,27 @@ pub fn parse_tc_batch_text(text: &str) -> Result<Vec<TcBatchEntry>, String> {
         }
         let chain = chain.ok_or_else(|| format!("line {}: missing chain <N>", line_no))?;
         let pref = pref.ok_or_else(|| format!("line {}: missing pref <N>", line_no))?;
+        if pref == 0 || pref == 65535 {
+            return Err(format!(
+                "line {}: pref {} is invalid (expected 1..=65534)",
+                line_no, pref
+            ));
+        }
         let handle = handle.ok_or_else(|| format!("line {}: missing handle <N>", line_no))?;
         if handle == 0 {
             return Err(format!("line {}: handle must be non-zero", line_no));
         }
         let protocol = protocol.ok_or_else(|| format!("line {}: missing protocol", line_no))?;
         let fi = flower_idx.ok_or_else(|| format!("line {}: only flower classifier is supported", line_no))?;
+
+        let dup_key = (dev.clone(), chain, pref, handle);
+        if let Some(&prev_line) = seen_keys.get(&dup_key) {
+            return Err(format!(
+                "line {}: duplicate tc filter (dev={}, chain={}, pref={}, handle=0x{:x}) already defined on line {}",
+                line_no, dev, chain, pref, handle, prev_line
+            ));
+        }
+        seen_keys.insert(dup_key, line_no);
 
         // Chain 0 jump rule into chain 100
         if chain == 0 {
@@ -1143,40 +1263,51 @@ pub fn parse_tc_batch_text(text: &str) -> Result<Vec<TcBatchEntry>, String> {
                     j += 2;
                 }
                 "action" if j + 1 < tokens.len() => {
-                    if j + 2 != tokens.len() {
-                        return Err(format!(
-                            "line {}: unsupported multi-token or chained tc action '{}'",
-                            line_no,
-                            tokens[j..].join(" ")
-                        ));
-                    }
-                    action = match tokens[j + 1] {
-                        "pass" | "ok" => Some(TcFlowerAction::Pass),
-                        "drop" => Some(TcFlowerAction::Drop),
-                        other => {
+                    let rest = &tokens[j + 1..];
+                    action = match rest {
+                        ["pass"] | ["ok"] | ["gact", "pass"] | ["gact", "ok"] => {
+                            Some(TcFlowerAction::Pass)
+                        }
+                        ["drop"] | ["gact", "drop"] => Some(TcFlowerAction::Drop),
+                        _ => {
                             return Err(format!(
-                                "line {}: unsupported tc action '{}' (only pass or drop can offload to IFP)",
-                                line_no, other
+                                "line {}: unsupported tc action '{}' (only [gact] pass|ok|drop can offload to IFP)",
+                                line_no,
+                                tokens[j..].join(" ")
                             ));
                         }
                     };
-                    j += 2;
+                    j = tokens.len();
                 }
                 other => {
                     return Err(format!(
-                        "line {}: unsupported tc flower key '{}' (cannot offload to Tomahawk 1 IFP)",
+                        "line {}: unsupported tc flower key '{}' (cannot offload to switch IFP)",
                         line_no, other
                     ));
                 }
             }
         }
 
+        if protocol == "802.1q" && vlan_id.is_none() {
+            return Err(format!(
+                "line {}: protocol 802.1q requires vlan_id",
+                line_no
+            ));
+        }
         let proto = proto.ok_or_else(|| {
             format!(
                 "line {}: protocol 802.1q requires vlan_ethtype ipv4 or ipv6",
                 line_no
             )
         })?;
+        if (l4_src_port.is_some() || l4_dst_port.is_some())
+            && !matches!(ip_proto, Some(6) | Some(17))
+        {
+            return Err(format!(
+                "line {}: src_port/dst_port requires ip_proto tcp (6) or udp (17)",
+                line_no
+            ));
+        }
         let action = action.ok_or_else(|| format!("line {}: missing action pass|drop", line_no))?;
         let icmp_type_code = match (icmp_type, icmp_code) {
             (Some(t), Some(c)) => Some(((u16::from(t) << 8) | u16::from(c), 0xffff)),
@@ -1203,9 +1334,21 @@ pub fn parse_tc_batch_text(text: &str) -> Result<Vec<TcBatchEntry>, String> {
             action,
             unsupported_attrs: Vec::new(),
         };
+
+        let hw_prio = filter.hw_priority();
+        if let Some(&(prev_line, prev_pref, prev_handle)) =
+            seen_hw_prios.get(&(dev.clone(), hw_prio))
+        {
+            return Err(format!(
+                "line {}: hw_priority() collision ({}) on dev={} between (pref={}, handle=0x{:x}) and line {} (pref={}, handle=0x{:x})",
+                line_no, hw_prio, dev, pref, handle, prev_line, prev_pref, prev_handle
+            ));
+        }
+        seen_hw_prios.insert((dev.clone(), hw_prio), (line_no, pref, handle));
+
         // Dry-validate lowering into Tomahawk 1 QSET-safe FieldRule
         let dummy_lp = LogicalPort::try_new(1).expect("valid dummy port");
-        tc_flower_to_field_rule(&filter, Some(dummy_lp), vlan_id)
+        tc_flower_to_field_rule(&filter, Some(dummy_lp), None)
             .map_err(|e| format!("line {}: {}", line_no, e))?;
 
         entries.push(TcBatchEntry::Filter { dev, filter });
@@ -1261,7 +1404,9 @@ mod tests {
                     );
                 }
                 FieldRule::EgressCpuCopp { cpu_queue, .. } => {
-                    assert!(cpu_queue.is_some(), "GID 6 must qualify CpuQueue");
+                    if cpu_queue.is_none() {
+                        assert_eq!(e.priority, 1, "GID 6 catch-all must have priority 1");
+                    }
                 }
                 FieldRule::Ipv4Sec { .. } | FieldRule::Ipv6Sec { .. } => {
                     assert_eq!(*e.rule.action(), FieldActionKind::Drop);
@@ -1272,8 +1417,8 @@ mod tests {
         assert_eq!(by_gid.get(&FieldGroupId::Ipv4Sec), Some(&3));
         assert_eq!(by_gid.get(&FieldGroupId::Ipv6Sec), Some(&3));
         assert_eq!(by_gid.get(&FieldGroupId::L2Ebtables), Some(&4));
-        assert_eq!(by_gid.get(&FieldGroupId::EgressCpuCopp), Some(&8));
-        assert!(by_gid.get(&FieldGroupId::ControlPlane).copied().unwrap_or(0) >= 26);
+        assert_eq!(by_gid.get(&FieldGroupId::EgressCpuCopp), Some(&10));
+        assert!(by_gid.get(&FieldGroupId::ControlPlane).copied().unwrap_or(0) >= 28);
 
         // Verify BGP sport 179, multihop BFD 4784, and IPv6 catch-alls exist in GID 4
         assert!(entries.iter().any(|e| matches!(
@@ -1403,6 +1548,162 @@ filter add dev swp31s0 ingress chain 100 pref 100 handle 1 protocol 802.1q flowe
                 m.description,
                 m.priority,
                 max_tc_prio
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_copp_separates_host_pmtud_and_adds_cos8_plus_efp_catchall() {
+        let entries = builtin_copp_field_entries(0);
+
+        let pmtud_v4 = entries
+            .iter()
+            .find(|e| e.description == "builtin-copp-pmtud-icmpv4-unreach")
+            .expect("missing ICMPv4 PMTUD rule");
+        let icmp_v4 = entries
+            .iter()
+            .find(|e| e.description == "builtin-copp-icmpv4-host")
+            .expect("missing icmpv4-host rule");
+        assert!(pmtud_v4.priority > icmp_v4.priority);
+        assert!(matches!(
+            pmtud_v4.rule,
+            FieldRule::ControlPlane {
+                ip_type: Some(FieldIpType::Ipv4Any),
+                dst_class_l3: Some((2, 0xff)),
+                ip_proto: Some(1),
+                icmp_type_code: Some((0x0300, 0xff00)),
+                action: FieldActionKind::Police {
+                    class_id: Some(3),
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let pmtud_v6 = entries
+            .iter()
+            .find(|e| e.description == "builtin-copp-pmtud-icmpv6-ptb")
+            .expect("missing ICMPv6 PMTUD rule");
+        let icmp_v6 = entries
+            .iter()
+            .find(|e| e.description == "builtin-copp-icmpv6-host")
+            .expect("missing icmpv6-host rule");
+        assert!(pmtud_v6.priority > icmp_v6.priority);
+        assert!(matches!(
+            pmtud_v6.rule,
+            FieldRule::ControlPlane {
+                ip_type: Some(FieldIpType::Ipv6),
+                dst_class_l3: Some((2, 0xff)),
+                ip_proto: Some(58),
+                icmp_type_code: Some((0x0200, 0xff00)),
+                action: FieldActionKind::Police {
+                    class_id: Some(3),
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let cos8 = entries
+            .iter()
+            .find(|e| e.description == "builtin-egress-copp-cos8")
+            .expect("missing EFP CoS 8 sFlow rule");
+        assert!(matches!(
+            cos8.rule,
+            FieldRule::EgressCpuCopp {
+                cpu_queue: Some(8),
+                action: FieldActionKind::Police { policer, .. },
+            } if policer.rate_pps().get() == 5000 && policer.burst_pps().get() == 1000
+        ));
+
+        let catchall = entries
+            .iter()
+            .find(|e| e.description == "builtin-egress-copp-catchall")
+            .expect("missing EFP catch-all rule");
+        assert_eq!(catchall.priority, 1);
+        assert!(matches!(
+            catchall.rule,
+            FieldRule::EgressCpuCopp {
+                cpu_queue: None,
+                action: FieldActionKind::Police { policer, .. },
+            } if policer.rate_pps().get() == 400 && policer.burst_pps().get() == 100
+        ));
+    }
+
+    #[test]
+    fn tc_flower_rejects_vlan_override_on_forwarding_vlan() {
+        let filter = TcFlowerFilter {
+            ifindex: 10,
+            chain: TC_ACL_CHAIN,
+            pref: 100,
+            handle: 1,
+            proto: TcFlowerProto::Ipv4,
+            vlan_id: Some(999),
+            src_ip4: None,
+            dst_ip4: None,
+            src_ip6: None,
+            dst_ip6: None,
+            ip_proto: Some(6),
+            l4_src_port: None,
+            l4_dst_port: Some(L4PortMatch::Exact(179)),
+            icmp_type_code: None,
+            action: TcFlowerAction::Drop,
+            unsupported_attrs: Vec::new(),
+        };
+        let err = tc_flower_to_field_rule(&filter, None, Some(1121)).unwrap_err();
+        assert!(err.contains("QinQ"), "unexpected error: {}", err);
+
+        // Physical port without forwarding_vlan allows filter.vlan_id
+        let lp = LogicalPort::try_new(1).unwrap();
+        assert!(tc_flower_to_field_rule(&filter, Some(lp), None).is_ok());
+    }
+
+    #[test]
+    fn check_tc_parses_hex_handles_continuations_inline_comments_and_gact() {
+        let batch = "
+filter replace dev br-wan.1121 ingress chain 100 pref 100 handle a protocol ip \\
+    flower src_ip 198.51.100.1/32 ip_proto tcp dst_port 179 action gact pass # inline comment
+filter replace dev br-wan.1121 ingress chain 100 pref 100 handle 10 protocol ip flower \\
+    ip_proto tcp dst_port 179 action gact drop # 10 hex == 16
+filter replace dev br-wan.1121 ingress chain 100 pref 100 handle 0x20 protocol ip flower \\
+    ip_proto udp dst_port 3784 action drop
+";
+        let entries = parse_tc_batch_text(batch).unwrap();
+        assert_eq!(entries.len(), 3);
+        let handles: Vec<u32> = entries
+            .iter()
+            .map(|e| match e {
+                TcBatchEntry::Filter { filter, .. } => filter.handle,
+                _ => panic!("expected filter"),
+            })
+            .collect();
+        assert_eq!(handles, vec![0xa, 0x10, 0x20]);
+    }
+
+    #[test]
+    fn check_tc_rejects_bad_prefs_missing_ip_proto_missing_vlan_id_and_collisions() {
+        let bad_cases = [
+            // pref 0 and 65535 rejected
+            "filter add dev swp1 ingress chain 100 pref 0 handle 1 protocol ip flower ip_proto tcp dst_port 179 action drop",
+            "filter add dev swp1 ingress chain 100 pref 65535 handle 1 protocol ip flower ip_proto tcp dst_port 179 action drop",
+            // L4 ports require ip_proto tcp or udp
+            "filter add dev swp1 ingress chain 100 pref 100 handle 1 protocol ip flower dst_port 179 action drop",
+            "filter add dev swp1 ingress chain 100 pref 100 handle 1 protocol ip flower ip_proto 132 dst_port 179 action drop",
+            "filter add dev swp1 ingress chain 100 pref 100 handle 1 protocol ip flower ip_proto icmp src_port 80 action drop",
+            // protocol 802.1q requires vlan_id
+            "filter add dev swp1 ingress chain 100 pref 100 handle 1 protocol 802.1q flower vlan_ethtype ipv4 ip_proto tcp dst_port 179 action drop",
+            // duplicate (dev, chain, pref, handle)
+            "filter add dev swp1 ingress chain 100 pref 100 handle a protocol ip flower ip_proto tcp dst_port 179 action drop\n\
+             filter add dev swp1 ingress chain 100 pref 100 handle 0xa protocol ip flower ip_proto tcp dst_port 22 action drop",
+            // hw_priority() collision on same device (handles 0x1000 and 0x1001 both clamp to 4095)
+            "filter add dev swp1 ingress chain 100 pref 100 handle 1000 protocol ip flower ip_proto tcp dst_port 179 action drop\n\
+             filter add dev swp1 ingress chain 100 pref 100 handle 1001 protocol ip flower ip_proto tcp dst_port 22 action drop",
+        ];
+        for bad in bad_cases {
+            assert!(
+                parse_tc_batch_text(bad).is_err(),
+                "expected parse_tc_batch_text to reject: {}",
+                bad
             );
         }
     }

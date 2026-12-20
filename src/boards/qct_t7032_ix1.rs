@@ -12,7 +12,7 @@ use crate::config::{
     CageConfig, CageSplit, DevlinkConfig, PortEntry, format_pbmp_hex, set_pbmp_bit,
     strip_per_port_bcm_keys, write_port_buffer_config,
 };
-use crate::platform::{PlatformStatus, compute_fan_pwm_pct, deassert_qsfp_cplds};
+use crate::platform::{PlatformStatus, compute_fan_pwm_pct, deassert_qsfp_cplds, read_qsfp_cpld_presence_mask, reset_qsfp_cpld_cage};
 use crate::sdk::{SdkError, ffi};
 use crate::types::LogicalPort;
 
@@ -280,47 +280,93 @@ impl QctT7032Ix1 {
         Ok(true)
     }
 
+    fn has_thermal_attrs(dir: &Path) -> bool {
+        (1..=8).any(|idx| dir.join(format!("temp{}_input", idx)).exists())
+            || (1..=4).any(|idx| dir.join(format!("pwm{}", idx)).exists())
+    }
+
+    fn write_fan_pwm(dir: &Path, pwm_raw: u32) -> usize {
+        let mut pwm_written = 0usize;
+        let val = format!("{}\n", pwm_raw);
+        for idx in 1..=4 {
+            let pp = dir.join(format!("pwm{}", idx));
+            if pp.exists() && fs::write(&pp, &val).is_ok() {
+                pwm_written += 1;
+            }
+        }
+        if pwm_written == 0 {
+            eprintln!(
+                "ERROR: IX1 thermal fan PWM control unavailable (no writable pwm1..4 under {})",
+                dir.display()
+            );
+        }
+        pwm_written
+    }
+
     fn update_thermal_fans(sysfs_root: &Path) -> Result<(i32, u8), String> {
-        let hwmon_base = sysfs_root.join(format!(
-            "bus/i2c/devices/{}/hwmon",
-            HWMON_CY8C_BUS_ADDR
-        ));
-        let mut max_temp_mc = 35_000i32;
+        let i2c_dir = sysfs_root.join(format!("bus/i2c/devices/{}", HWMON_CY8C_BUS_ADDR));
+        let hwmon_base = i2c_dir.join("hwmon");
         let mut hwmon_dir: Option<PathBuf> = None;
 
         if let Ok(entries) = fs::read_dir(&hwmon_base) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|ent| ent.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("hwmon"))
+                })
+                .collect();
+            candidates.sort();
+            for p in candidates {
+                if Self::has_thermal_attrs(&p) {
                     hwmon_dir = Some(p);
                     break;
                 }
             }
         }
 
-        if let Some(dir) = hwmon_dir {
-            for idx in 1..=8 {
-                let tp = dir.join(format!("temp{}_input", idx));
-                if let Ok(s) = fs::read_to_string(&tp) {
-                    if let Ok(mc) = s.trim().parse::<i32>() {
-                        if mc > max_temp_mc {
-                            max_temp_mc = mc;
-                        }
-                    }
+        let dir = hwmon_dir.or_else(|| i2c_dir.is_dir().then_some(i2c_dir));
+
+        let Some(dir) = dir else {
+            eprintln!(
+                "ERROR: IX1 thermal hwmon directory missing under {}; failing safe to 100% fan PWM",
+                hwmon_base.display()
+            );
+            return Ok((0, 100));
+        };
+
+        let mut valid_sensors = 0usize;
+        let mut max_temp_mc = i32::MIN;
+        for idx in 1..=8 {
+            let tp = dir.join(format!("temp{}_input", idx));
+            if let Ok(s) = fs::read_to_string(&tp)
+                && let Ok(mc) = s.trim().parse::<i32>()
+                && mc > 0
+                && mc < 150_000
+            {
+                valid_sensors += 1;
+                if mc > max_temp_mc {
+                    max_temp_mc = mc;
                 }
             }
-            let pwm_pct = compute_fan_pwm_pct(max_temp_mc);
-            let pwm_raw = ((pwm_pct as u32) * 255) / 100;
-            for idx in 1..=4 {
-                let pp = dir.join(format!("pwm{}", idx));
-                if pp.exists() {
-                    let _ = fs::write(&pp, format!("{}\n", pwm_raw));
-                }
-            }
-            return Ok((max_temp_mc, pwm_pct));
         }
 
-        Ok((max_temp_mc, compute_fan_pwm_pct(max_temp_mc)))
+        if valid_sensors == 0 {
+            eprintln!(
+                "ERROR: IX1 thermal sensors unreadable under {}; failing safe to 100% fan PWM (255)",
+                dir.display()
+            );
+            Self::write_fan_pwm(&dir, 255);
+            return Ok((0, 100));
+        }
+
+        let pwm_pct = compute_fan_pwm_pct(max_temp_mc);
+        let pwm_raw = ((pwm_pct as u32) * 255) / 100;
+        Self::write_fan_pwm(&dir, pwm_raw);
+        Ok((max_temp_mc, pwm_pct))
     }
 
     fn smbus_write_byte_i2c17(reg: u8, val: u8) -> Result<(), String> {
@@ -361,19 +407,18 @@ impl QctT7032Ix1 {
 
     fn kick_watchdog(sysfs_root: &Path) -> Result<bool, String> {
         let wd_dir = sysfs_root.join(format!("bus/i2c/devices/{}", WATCHDOG_CPLD_BUS_ADDR));
-        if !wd_dir.exists() {
-            return Ok(false);
-        }
-        for attr in ["watchdog_keepalive", "wdt_kick", "watchdog", "ix1_mntr_enable"] {
-            let p = wd_dir.join(attr);
-            if p.exists() {
-                let val = if attr == "ix1_mntr_enable" {
-                    b"0x1\n".as_slice()
-                } else {
-                    b"1\n".as_slice()
-                };
-                fs::write(&p, val).map_err(|e| format!("kick {}: {}", p.display(), e))?;
-                return Ok(true);
+        if wd_dir.exists() {
+            for attr in ["watchdog_keepalive", "wdt_kick", "watchdog", "ix1_mntr_enable"] {
+                let p = wd_dir.join(attr);
+                if p.exists() {
+                    let val = if attr == "ix1_mntr_enable" {
+                        b"0x1\n".as_slice()
+                    } else {
+                        b"1\n".as_slice()
+                    };
+                    fs::write(&p, val).map_err(|e| format!("kick {}: {}", p.display(), e))?;
+                    return Ok(true);
+                }
             }
         }
         if sysfs_root == Path::new("/sys") && Path::new(WATCHDOG_CPLD_I2C_DEV).exists() {
@@ -429,8 +474,14 @@ impl SwitchBoard for QctT7032Ix1 {
 
     fn matches_sysfs_at(&self, sysfs_root: &Path) -> bool {
         let pci_ids = find_broadcom_pci_device_ids(sysfs_root);
-        if !pci_ids.is_empty() {
-            return pci_ids.contains(&self.pci_device_id());
+        if pci_ids.contains(&self.pci_device_id()) {
+            return true;
+        }
+        let known_other_asic = crate::boards::ALL_BOARDS
+            .iter()
+            .any(|b| b.id() != self.id() && pci_ids.contains(&b.pci_device_id()));
+        if known_other_asic {
+            return false;
         }
         sysfs_root.join("bus/i2c/devices/20-0054").exists()
     }
@@ -465,6 +516,32 @@ impl SwitchBoard for QctT7032Ix1 {
         &NON_PORT_VALID_BITS
     }
 
+    fn validate_cages(&self, cages: &[CageConfig]) -> Result<(), String> {
+        for cc in cages {
+            let Some(wiring) = self.cage_wiring(cc.cage) else {
+                return Err(format!("IX1 unknown cage {}", cc.cage));
+            };
+            let sub_count: u8 = match cc.split {
+                CageSplit::Unfanned1x => 1,
+                CageSplit::Split2x => 2,
+                CageSplit::Split4x => 4,
+            };
+            for s in 0..sub_count {
+                let lp = wiring.lp_base + u16::from(s);
+                if self.non_port_valid_bits().contains(&lp) {
+                    return Err(format!(
+                        "IX1 cage {} ({:?}) subport {} collides with reserved logical port {}",
+                        cc.cage, cc.split, s, lp
+                    ));
+                }
+                LogicalPort::try_new(i32::from(lp)).map_err(|e| {
+                    format!("IX1 cage {} ({:?}) subport {}: {}", cc.cage, cc.split, s, e)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn render_bcm_config(&self, base_bcm: &str, devlink: &DevlinkConfig) -> Result<String, String> {
         let (rendered, _) = self.render_bcm_config_and_porttab(base_bcm, devlink)?;
         Ok(rendered)
@@ -476,6 +553,7 @@ impl SwitchBoard for QctT7032Ix1 {
         devlink: &DevlinkConfig,
     ) -> Result<(String, Vec<PortEntry>), String> {
         let cages = devlink.resolve_cages()?;
+        self.validate_cages(&cages)?;
         Ok(self.render_cages_internal(base_bcm, &cages))
     }
 
@@ -531,7 +609,7 @@ impl SwitchBoard for QctT7032Ix1 {
         sysfs_root.join(format!("bus/i2c/devices/{}-0050/eeprom", bus))
     }
 
-    fn init_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String> {
+    fn init_chassis_hw_deferred_wdt(&self, state: &mut ChassisHwState) -> Result<(), String> {
         let gpio_root = state.sysfs_root.join("class/gpio");
         let mut gpio_chips_found = 0usize;
         for base in PCA9555_BASES {
@@ -542,7 +620,6 @@ impl SwitchBoard for QctT7032Ix1 {
         let qsfp_power_asserted = Self::assert_qsfp_power(&state.sysfs_root, &gpio_root)?;
         let qsfp_cplds_deasserted = deassert_qsfp_cplds(&state.sysfs_root, &QSFP_CPLD_BUS_ADDRS);
         let (max_temp_mc, fan_pwm_pct) = Self::update_thermal_fans(&state.sysfs_root)?;
-        let watchdog_kicked = Self::kick_watchdog(&state.sysfs_root)?;
 
         state.status = PlatformStatus {
             gpio_chips_found,
@@ -550,24 +627,52 @@ impl SwitchBoard for QctT7032Ix1 {
             qsfp_cplds_deasserted,
             fan_pwm_pct,
             max_temp_mc,
-            watchdog_kicked,
+            watchdog_kicked: false,
         };
+        Ok(())
+    }
+
+    fn init_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String> {
+        self.init_chassis_hw_deferred_wdt(state)?;
+        let watchdog_kicked = Self::kick_watchdog(&state.sysfs_root)?;
+        state.status.watchdog_kicked = watchdog_kicked;
         Ok(())
     }
 
     fn poll_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String> {
         let (max_temp_mc, fan_pwm_pct) = Self::update_thermal_fans(&state.sysfs_root)?;
-        let watchdog_kicked = Self::kick_watchdog(&state.sysfs_root)?;
         state.status.max_temp_mc = max_temp_mc;
         state.status.fan_pwm_pct = fan_pwm_pct;
-        state.status.watchdog_kicked = watchdog_kicked;
         Ok(())
     }
 
-    fn disarm_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String> {
-        Self::disarm_watchdog(&state.sysfs_root)?;
-        state.status.watchdog_kicked = false;
-        Ok(())
+    fn kick_watchdog_at(&self, sysfs_root: &Path) -> Result<bool, String> {
+        Self::kick_watchdog(sysfs_root)
+    }
+
+    fn disarm_watchdog_at(&self, sysfs_root: &Path) -> Result<(), String> {
+        Self::disarm_watchdog(sysfs_root)
+    }
+
+    fn read_qsfp_presence_mask(&self) -> Option<u32> {
+        self.read_qsfp_presence_mask_at(Path::new("/sys"))
+    }
+
+    fn read_qsfp_presence_mask_at(&self, sysfs_root: &Path) -> Option<u32> {
+        read_qsfp_cpld_presence_mask(sysfs_root, &QSFP_CPLD_BUS_ADDRS)
+    }
+
+    fn reset_qsfp_cage_hw(&self, cage: u8, pulse: bool) -> Result<String, String> {
+        self.reset_qsfp_cage_hw_at(Path::new("/sys"), cage, pulse)
+    }
+
+    fn reset_qsfp_cage_hw_at(
+        &self,
+        sysfs_root: &Path,
+        cage: u8,
+        pulse: bool,
+    ) -> Result<String, String> {
+        reset_qsfp_cpld_cage(sysfs_root, &QSFP_CPLD_BUS_ADDRS, cage, pulse)
     }
 }
 
@@ -867,5 +972,186 @@ pbmp_xport_xe.0=0x1
                 step: 1,
             }
         );
+    }
+
+    #[test]
+    fn ix1_cage_32_four_way_split_maps_logical_ports_130_through_133() {
+        let splits = parse_devlink_conf("port split swp32 count 4\n").unwrap();
+        let intf = parse_interfaces_text_with_base("", Path::new("/etc/network")).unwrap();
+        let devlink = DevlinkConfig::from_parts(splits, intf);
+        let (generated, porttab) = QctT7032Ix1
+            .render_bcm_config_and_porttab("mdio_output_delay=15\n", &devlink)
+            .unwrap();
+        let params = parse_config_bcm(&generated);
+
+        assert_eq!(porttab.len(), 35);
+        for (sub, lp) in [(0u8, 130i32), (1, 131), (2, 132), (3, 133)] {
+            let name = format!("swp32s{}", sub);
+            let pe = porttab
+                .iter()
+                .find(|p| p.linux_intf == name)
+                .unwrap_or_else(|| panic!("missing {} in porttab", name));
+            assert_eq!(pe.logical_port.as_raw(), lp);
+            assert_eq!(pe.sdk_intf, format!("xe{}", lp));
+            assert_eq!(
+                params.get(&format!("portmap_{}.0", lp)).map(String::as_str),
+                Some(format!("{}:10", 125 + sub).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn ix1_thermal_fails_safe_to_100_percent_pwm_when_sensors_missing_or_unreadable() {
+        let root = std::env::temp_dir().join(format!("lypy-ix1-thermal-fs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Missing hwmon dir -> fails safe to 100% PWM
+        let (temp_missing, pwm_missing) = QctT7032Ix1::update_thermal_fans(&root).unwrap();
+        assert_eq!(temp_missing, 0);
+        assert_eq!(pwm_missing, 100);
+
+        // Present hwmon dir with unreadable/malformed sensors -> writes 255 to pwm1..4
+        let hwmon = root.join("bus/i2c/devices/0-004e/hwmon/hwmon0");
+        fs::create_dir_all(&hwmon).unwrap();
+        fs::write(hwmon.join("temp1_input"), b"not-a-number\n").unwrap();
+        for idx in 1..=4 {
+            fs::write(hwmon.join(format!("pwm{}", idx)), b"89\n").unwrap();
+        }
+        let (temp_bad, pwm_bad) = QctT7032Ix1::update_thermal_fans(&root).unwrap();
+        assert_eq!(temp_bad, 0);
+        assert_eq!(pwm_bad, 100);
+        for idx in 1..=4 {
+            assert_eq!(
+                fs::read_to_string(hwmon.join(format!("pwm{}", idx))).unwrap(),
+                "255\n"
+            );
+        }
+
+        // Valid sensor restores normal fan curve
+        fs::write(hwmon.join("temp1_input"), b"35000\n").unwrap();
+        let (temp_ok, pwm_ok) = QctT7032Ix1::update_thermal_fans(&root).unwrap();
+        assert_eq!(temp_ok, 35_000);
+        assert_eq!(pwm_ok, 35);
+        assert_eq!(fs::read_to_string(hwmon.join("pwm1")).unwrap(), "89\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ix1_deferred_wdt_init_does_not_arm_watchdog_until_kick() {
+        let root = std::env::temp_dir().join(format!("lypy-ix1-defer-wdt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let wd_dir = root.join("bus/i2c/devices/17-003f");
+        fs::create_dir_all(&wd_dir).unwrap();
+        let attr = wd_dir.join("ix1_mntr_enable");
+        fs::write(&attr, b"0x0\n").unwrap();
+
+        let pm = PlatformManager::new_with_board(&root, &QctT7032Ix1);
+        let st = pm.init_board_deferred_wdt().unwrap();
+        assert!(!st.watchdog_kicked);
+        assert_eq!(fs::read_to_string(&attr).unwrap(), "0x0\n");
+
+        assert!(pm.kick_watchdog().unwrap());
+        assert!(pm.status().watchdog_kicked);
+        assert_eq!(fs::read_to_string(&attr).unwrap(), "0x1\n");
+
+        pm.disarm_watchdog().unwrap();
+        assert!(!pm.status().watchdog_kicked);
+        assert_eq!(fs::read_to_string(&attr).unwrap(), "0x0\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ix1_thermal_child_hwmon_layout_ignores_unpopulated_channels() {
+        let root = std::env::temp_dir().join(format!("lypy-ix1-thermal-child-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let hwmon = root.join("bus/i2c/devices/0-004e/hwmon/hwmon1");
+        fs::create_dir_all(&hwmon).unwrap();
+        let temps = [
+            (1, "27000\n"),
+            (2, "33000\n"),
+            (3, "30000\n"),
+            (4, "-100000\n"),
+            (5, "28000\n"),
+            (6, "42000\n"),
+            (7, "-100000\n"),
+            (8, "-100000\n"),
+        ];
+        for (idx, val) in temps {
+            fs::write(hwmon.join(format!("temp{}_input", idx)), val).unwrap();
+        }
+        for idx in 1..=4 {
+            fs::write(hwmon.join(format!("pwm{}", idx)), b"13\n").unwrap();
+        }
+
+        let (max_temp_mc, pwm_pct) = QctT7032Ix1::update_thermal_fans(&root).unwrap();
+        assert_eq!(max_temp_mc, 42_000);
+        let expected_pct = compute_fan_pwm_pct(42_000);
+        let expected_raw = ((expected_pct as u32) * 255) / 100;
+        assert_eq!(pwm_pct, expected_pct);
+        for idx in 1..=4 {
+            assert_eq!(
+                fs::read_to_string(hwmon.join(format!("pwm{}", idx))).unwrap(),
+                format!("{}\n", expected_raw)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ix1_thermal_parent_i2c_dir_fallback_for_quanta_hwmon_ix_series() {
+        let root = std::env::temp_dir().join(format!("lypy-ix1-thermal-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let i2c_dir = root.join("bus/i2c/devices/0-004e");
+        let empty_hwmon = i2c_dir.join("hwmon/hwmon2");
+        fs::create_dir_all(&empty_hwmon).unwrap();
+
+        // quanta_hwmon_ix_series exposes temp{1,2,3,5,6}_input and pwm1 on 0-004e directly
+        fs::write(i2c_dir.join("temp1_input"), b"-5000\n").unwrap();
+        fs::write(i2c_dir.join("temp2_input"), b"45000\n").unwrap();
+        fs::write(i2c_dir.join("temp3_input"), b"31000\n").unwrap();
+        fs::write(i2c_dir.join("temp5_input"), b"0\n").unwrap();
+        fs::write(i2c_dir.join("temp6_input"), b"150000\n").unwrap();
+        fs::write(i2c_dir.join("pwm1"), b"13\n").unwrap();
+
+        let (max_temp_mc, pwm_pct) = QctT7032Ix1::update_thermal_fans(&root).unwrap();
+        assert_eq!(max_temp_mc, 45_000);
+        let expected_pct = compute_fan_pwm_pct(45_000);
+        let expected_raw = ((expected_pct as u32) * 255) / 100;
+        assert_eq!(pwm_pct, expected_pct);
+        assert_eq!(
+            fs::read_to_string(i2c_dir.join("pwm1")).unwrap(),
+            format!("{}\n", expected_raw)
+        );
+        assert!(!empty_hwmon.join("pwm1").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ix1_thermal_parent_i2c_dir_fails_safe_when_all_sensors_invalid() {
+        let root = std::env::temp_dir().join(format!("lypy-ix1-thermal-parent-fs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let i2c_dir = root.join("bus/i2c/devices/0-004e");
+        fs::create_dir_all(i2c_dir.join("hwmon/hwmon2")).unwrap();
+        fs::write(i2c_dir.join("temp1_input"), b"-5000\n").unwrap();
+        fs::write(i2c_dir.join("temp2_input"), b"-100000\n").unwrap();
+        fs::write(i2c_dir.join("temp3_input"), b"0\n").unwrap();
+        fs::write(i2c_dir.join("temp5_input"), b"150000\n").unwrap();
+        fs::write(i2c_dir.join("temp6_input"), b"bad\n").unwrap();
+        fs::write(i2c_dir.join("pwm1"), b"89\n").unwrap();
+
+        let (max_temp_mc, pwm_pct) = QctT7032Ix1::update_thermal_fans(&root).unwrap();
+        assert_eq!(max_temp_mc, 0);
+        assert_eq!(pwm_pct, 100);
+        assert_eq!(fs::read_to_string(i2c_dir.join("pwm1")).unwrap(), "255\n");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

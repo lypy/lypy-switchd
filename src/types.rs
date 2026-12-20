@@ -114,12 +114,12 @@ pub struct LogicalPort(NonZeroU16);
 
 impl LogicalPort {
     pub const MIN_RAW: u16 = 1;
-    pub const MAX_RAW: u16 = 130;
+    pub const MAX_RAW: u16 = 133;
 
     pub fn try_new(port: i32) -> Result<Self, String> {
         if !(Self::MIN_RAW as i32..=Self::MAX_RAW as i32).contains(&port) {
             return Err(format!(
-                "invalid Tomahawk logical port {}: expected {}..={}",
+                "invalid switch logical port {}: expected {}..={}",
                 port,
                 Self::MIN_RAW,
                 Self::MAX_RAW
@@ -136,7 +136,7 @@ impl LogicalPort {
         self.0.get()
     }
 
-    /// Bijective dedicated internal PVID for this physical port (3601..=3730).
+    /// Bijective dedicated internal PVID for this physical port (3601..=3733).
     pub const fn internal_pvid(self) -> PortInternalVid {
         PortInternalVid(3600 + self.0.get())
     }
@@ -243,7 +243,7 @@ impl TrapVid {
     }
 }
 
-/// Per-port dedicated internal PVID (3601..=3730), constructible only via LogicalPort::internal_pvid.
+/// Per-port dedicated internal PVID (3601..=3733), constructible only via LogicalPort::internal_pvid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PortInternalVid(u16);
 
@@ -253,18 +253,18 @@ impl PortInternalVid {
     }
 }
 
-/// Per-subinterface unique internal VLAN (3731..=4094), constructible only via SubifVidAllocator.
+/// Per-subinterface unique internal VLAN (3734..=4094), constructible only via SubifVidAllocator.
 ///
 /// Direct construction is forbidden at compile time:
 /// ```compile_fail
 /// use lypy_switchd::types::SubifInternalVid;
-/// let _ = SubifInternalVid(3731);
+/// let _ = SubifInternalVid(3734);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SubifInternalVid(u16);
 
 impl SubifInternalVid {
-    pub const MIN_RAW: u16 = 3731;
+    pub const MIN_RAW: u16 = 3734;
     pub const MAX_RAW: u16 = 4094;
 
     pub const fn as_u16(self) -> u16 {
@@ -298,7 +298,7 @@ impl SubifVidAllocator {
             return Ok(SubifInternalVid(vid));
         }
         if self.next > SubifInternalVid::MAX_RAW {
-            return Err("exhausted subinterface internal VLAN pool (3731..=4094)".to_string());
+            return Err("exhausted subinterface internal VLAN pool (3734..=4094)".to_string());
         }
         let vid = SubifInternalVid(self.next);
         self.next += 1;
@@ -819,10 +819,11 @@ impl DynamicEgressId {
     }
 }
 
-/// Monotonic allocator for DynamicEgressId.
+/// Allocator for DynamicEgressId with free-list reclamation.
 #[derive(Debug, Clone)]
 pub struct DynamicEgressAllocator {
     next: i32,
+    free_list: BTreeSet<i32>,
 }
 
 impl Default for DynamicEgressAllocator {
@@ -835,13 +836,24 @@ impl DynamicEgressAllocator {
     pub const fn new() -> Self {
         Self {
             next: DynamicEgressId::MIN_RAW,
+            free_list: BTreeSet::new(),
         }
     }
 
     pub fn alloc(&mut self) -> Result<DynamicEgressId, String> {
+        if let Some(raw) = self.free_list.pop_first() {
+            return DynamicEgressId::try_new(raw);
+        }
         let id = DynamicEgressId::try_new(self.next)?;
         self.next += 1;
         Ok(id)
+    }
+
+    pub fn free(&mut self, id: DynamicEgressId) {
+        let raw = id.as_raw();
+        if raw < self.next {
+            self.free_list.insert(raw);
+        }
     }
 }
 
@@ -873,11 +885,12 @@ impl EcmpGroupId {
     }
 }
 
-/// Monotonic allocator for EcmpGroupId.
+/// Allocator for EcmpGroupId with free-list reclamation.
 #[derive(Debug, Clone)]
 pub struct EcmpGroupAllocator {
     next: i32,
     step: i32,
+    free_list: BTreeSet<i32>,
 }
 
 impl Default for EcmpGroupAllocator {
@@ -891,6 +904,7 @@ impl EcmpGroupAllocator {
         Self {
             next: EcmpGroupId::MIN_RAW,
             step: 1,
+            free_list: BTreeSet::new(),
         }
     }
 
@@ -904,6 +918,7 @@ impl EcmpGroupAllocator {
         }
         self.next = start;
         self.step = step;
+        self.free_list.clear();
         Ok(())
     }
 
@@ -920,12 +935,26 @@ impl EcmpGroupAllocator {
     }
 
     pub fn alloc(&mut self) -> Result<EcmpGroupId, String> {
+        if let Some(raw) = self.free_list.pop_first() {
+            let id = EcmpGroupId::try_new(raw)?;
+            if self.step > 1 {
+                EcmpGroupId::try_new(raw + self.step - 1)?;
+            }
+            return Ok(id);
+        }
         let id = EcmpGroupId::try_new(self.next)?;
         if self.step > 1 {
             EcmpGroupId::try_new(self.next + self.step - 1)?;
         }
         self.next += self.step;
         Ok(id)
+    }
+
+    pub fn free(&mut self, id: EcmpGroupId) {
+        let raw = id.as_raw();
+        if raw < self.next {
+            self.free_list.insert(raw);
+        }
     }
 }
 
@@ -1102,13 +1131,14 @@ impl NexthopId {
 pub struct MultipathBranch {
     pub dev: String,
     pub gateway: Option<IpAddr>,
-    pub weight: u8,
+    pub weight: u16,
+    pub dead_or_linkdown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NexthopGroupMember {
     pub id: NexthopId,
-    pub weight: u8,
+    pub weight: u16,
 }
 
 /// Disjoint specification of a Linux RTM_NEWNEXTHOP object.
@@ -1118,6 +1148,7 @@ pub enum NexthopSpec {
     Single {
         dev: String,
         gateway: Option<IpAddr>,
+        dead_or_linkdown: bool,
     },
     Group(NonEmptyVec<NexthopGroupMember>),
 }
@@ -1127,6 +1158,7 @@ pub enum NexthopSpec {
 pub enum RouteAction {
     Blackhole,
     Unreachable,
+    Prohibit,
     Local,
     Broadcast,
     Anycast,
@@ -1374,8 +1406,13 @@ pub struct TcFlowerFilter {
 }
 
 impl TcFlowerFilter {
+    /// Strictly positive IFP priority preserving Linux `(pref, handle)` ordering
+    /// (lower `pref` wins, then lower `handle` wins). Uses 12 handle bits (`0..=4095`)
+    /// so `handle 1` and `handle 257` never collide, and stays strictly `>= 1` even at
+    /// `pref = 65535` (never colliding with OpenBCM negative priority sentinels).
     pub const fn hw_priority(&self) -> i32 {
-        ((65_535i32 - self.pref as i32) << 8) - ((self.handle & 0xff) as i32)
+        let h = if self.handle > 4095 { 4095 } else { self.handle as i32 };
+        ((65_535i32 - self.pref as i32) << 12) + (4095 - h) + 1
     }
 
     pub fn summary(&self) -> String {
@@ -1453,17 +1490,17 @@ mod tests {
         assert!(BridgeVid::try_new(3601).is_err());
 
         let lp1 = LogicalPort::try_new(1).unwrap();
-        let lp130 = LogicalPort::try_new(130).unwrap();
+        let lp133 = LogicalPort::try_new(133).unwrap();
         assert_eq!(lp1.internal_pvid().as_u16(), 3601);
-        assert_eq!(lp130.internal_pvid().as_u16(), 3730);
+        assert_eq!(lp133.internal_pvid().as_u16(), 3733);
         assert!(LogicalPort::try_new(0).is_err());
-        assert!(LogicalPort::try_new(131).is_err());
+        assert!(LogicalPort::try_new(134).is_err());
 
         let mut alloc = SubifVidAllocator::new();
         let s1 = alloc.alloc().unwrap();
         let s2 = alloc.alloc().unwrap();
-        assert_eq!(s1.as_u16(), 3731);
-        assert_eq!(s2.as_u16(), 3732);
+        assert_eq!(s1.as_u16(), 3734);
+        assert_eq!(s2.as_u16(), 3735);
         assert_eq!(TrapVid.as_u16(), 3600);
     }
 
@@ -1574,13 +1611,13 @@ mod tests {
         let v1 = alloc.alloc().unwrap();
         let v2 = alloc.alloc().unwrap();
         let v3 = alloc.alloc().unwrap();
-        assert_eq!((v1.as_u16(), v2.as_u16(), v3.as_u16()), (3731, 3732, 3733));
+        assert_eq!((v1.as_u16(), v2.as_u16(), v3.as_u16()), (3734, 3735, 3736));
 
         alloc.reclaim(v2);
         alloc.reclaim(v1);
-        assert_eq!(alloc.alloc().unwrap().as_u16(), 3731);
-        assert_eq!(alloc.alloc().unwrap().as_u16(), 3732);
         assert_eq!(alloc.alloc().unwrap().as_u16(), 3734);
+        assert_eq!(alloc.alloc().unwrap().as_u16(), 3735);
+        assert_eq!(alloc.alloc().unwrap().as_u16(), 3737);
     }
 
     #[test]
@@ -1611,5 +1648,38 @@ mod tests {
         // Reject invalid steps and double-wide overflow past MAX_RAW
         assert!(alloc_ix7.configure(EcmpGroupId::UNDERLAY_MIN_RAW, 0).is_err());
         assert!(alloc_ix7.configure(EcmpGroupId::MAX_RAW, 2).is_err());
+    }
+
+    #[test]
+    fn dynamic_egress_and_ecmp_allocators_reclaim_smallest_freed_id() {
+        let mut e_alloc = DynamicEgressAllocator::new();
+        let e0 = e_alloc.alloc().unwrap();
+        let e1 = e_alloc.alloc().unwrap();
+        let e2 = e_alloc.alloc().unwrap();
+        assert_eq!(e0.as_raw(), DynamicEgressId::MIN_RAW);
+        assert_eq!(e1.as_raw(), DynamicEgressId::MIN_RAW + 1);
+        assert_eq!(e2.as_raw(), DynamicEgressId::MIN_RAW + 2);
+
+        e_alloc.free(e1);
+        e_alloc.free(e0);
+        // Pops smallest freed ID first (e0, then e1), then advances monotonic next.
+        assert_eq!(e_alloc.alloc().unwrap(), e0);
+        assert_eq!(e_alloc.alloc().unwrap(), e1);
+        assert_eq!(e_alloc.alloc().unwrap().as_raw(), DynamicEgressId::MIN_RAW + 3);
+
+        let mut g_alloc = EcmpGroupAllocator::new();
+        g_alloc.configure(EcmpGroupId::UNDERLAY_MIN_RAW, 2).unwrap();
+        let g0 = g_alloc.alloc().unwrap();
+        let g1 = g_alloc.alloc().unwrap();
+        let g2 = g_alloc.alloc().unwrap();
+        assert_eq!(g0.as_raw(), EcmpGroupId::UNDERLAY_MIN_RAW);
+        assert_eq!(g1.as_raw(), EcmpGroupId::UNDERLAY_MIN_RAW + 2);
+        assert_eq!(g2.as_raw(), EcmpGroupId::UNDERLAY_MIN_RAW + 4);
+
+        g_alloc.free(g1);
+        g_alloc.free(g0);
+        assert_eq!(g_alloc.alloc().unwrap(), g0);
+        assert_eq!(g_alloc.alloc().unwrap(), g1);
+        assert_eq!(g_alloc.alloc().unwrap().as_raw(), EcmpGroupId::UNDERLAY_MIN_RAW + 6);
     }
 }

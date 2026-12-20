@@ -10,7 +10,7 @@ use crate::config::{
     CageConfig, CageSplit, DevlinkConfig, PortEntry, format_pbmp_hex, set_pbmp_bit,
     strip_per_port_bcm_keys, write_port_buffer_config,
 };
-use crate::platform::{PlatformStatus, deassert_qsfp_cplds};
+use crate::platform::{PlatformStatus, deassert_qsfp_cplds, read_qsfp_cpld_presence_mask, reset_qsfp_cpld_cage};
 use crate::sdk::{
     BCM_DBG_CNT_TRIG_PDISC, BCM_DBG_CNT_TRIG_RDROP, BCM_DBG_CNT_TRIG_RFILDR,
     BCM_DBG_CNT_TRIG_RIPD4, BCM_DBG_CNT_TRIG_RIPD6, BCM_DBG_CNT_TRIG_RPORTD,
@@ -22,7 +22,7 @@ use crate::types::LogicalPort;
 
 pub const QSFP_CPLD_BUS_ADDRS: [&str; 2] = ["14-0038", "15-0038"];
 pub const QSFP_EEPROM_BUS_OFFSET: u16 = 30;
-pub const NON_PORT_VALID_BITS: [u16; 7] = [64, 65, 66, 128, 129, 130, 131];
+pub const NON_PORT_VALID_BITS: [u16; 8] = [0, 64, 65, 66, 128, 129, 130, 131];
 pub const ONIE_EEPROM_PATHS: [&str; 1] = ["/sys/bus/i2c/devices/16-0054/eeprom"];
 pub const DEFAULT_BCM56870_SDK_PKG_DIR: &str = "/usr/share/lypy-switchd/bcm56870";
 
@@ -185,6 +185,20 @@ impl QctT7032Ix7 {
                     CageSplit::Split2x | CageSplit::Split4x => format!("swp{}s{}", cc.cage, s),
                 };
                 let lp = wiring.lp_base + (s as u16);
+                if self.non_port_valid_bits().contains(&lp) {
+                    eprintln!(
+                        "WARN: skipping IX7 cage {} ({:?}) subport {}: logical port {} collides with NON_PORT_VALID_BITS",
+                        cc.cage, cc.split, s, lp
+                    );
+                    continue;
+                }
+                let Ok(logical_port) = LogicalPort::try_new(lp as i32) else {
+                    eprintln!(
+                        "WARN: skipping IX7 cage {} ({:?}) subport {}: invalid logical port {}",
+                        cc.cage, cc.split, s, lp
+                    );
+                    continue;
+                };
                 let phys_lane = match cc.split {
                     CageSplit::Unfanned1x => wiring.phys_lane_base,
                     CageSplit::Split2x => wiring.phys_lane_base + (s as u16) * 2,
@@ -197,17 +211,15 @@ impl QctT7032Ix7 {
                 };
                 let serdes_if_type = if cc.speed_gbps >= 40 { 14 } else { 13 };
                 set_pbmp_bit(&mut xport_words, lp as usize);
-                if let Ok(logical_port) = LogicalPort::try_new(lp as i32) {
-                    porttab.push(PortEntry {
-                        linux_intf,
-                        sdk_intf: sdk_intf.clone(),
-                        unit: 0,
-                        is_fabric: false,
-                        logical_port,
-                        num_ganged_ports: 1,
-                        is_loopback: false,
-                    });
-                }
+                porttab.push(PortEntry {
+                    linux_intf,
+                    sdk_intf: sdk_intf.clone(),
+                    unit: 0,
+                    is_fabric: false,
+                    logical_port,
+                    num_ganged_ports: 1,
+                    is_loopback: false,
+                });
                 resolved.push(ResolvedIx7Port {
                     sdk_intf,
                     lp,
@@ -298,6 +310,31 @@ impl QctT7032Ix7 {
         (out, porttab)
     }
 
+    fn validate_fw_path_for_diag(path: &Path) -> Result<&str, SdkError> {
+        let s = path.to_str().ok_or_else(|| {
+            SdkError::new(
+                "validate_fw_path_for_diag",
+                -4,
+                format!("non-UTF-8 firmware path: {}", path.display()),
+            )
+        })?;
+        if s.is_empty()
+            || !s
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':'))
+        {
+            return Err(SdkError::new(
+                "validate_fw_path_for_diag",
+                -4,
+                format!(
+                    "unsafe characters or whitespace in BCM56870 firmware path: {:?}",
+                    s
+                ),
+            ));
+        }
+        Ok(s)
+    }
+
     fn assert_qsfp_power(gpio_root: &Path) -> Result<bool, String> {
         for attr in ["qsfp28_power_enable/value", "qsfp_power_enable/value"] {
             let p = gpio_root.join(attr);
@@ -326,8 +363,14 @@ impl SwitchBoard for QctT7032Ix7 {
 
     fn matches_sysfs_at(&self, sysfs_root: &Path) -> bool {
         let pci_ids = find_broadcom_pci_device_ids(sysfs_root);
-        if !pci_ids.is_empty() {
-            return pci_ids.contains(&self.pci_device_id());
+        if pci_ids.contains(&self.pci_device_id()) {
+            return true;
+        }
+        let known_other_asic = crate::boards::ALL_BOARDS
+            .iter()
+            .any(|b| b.id() != self.id() && pci_ids.contains(&b.pci_device_id()));
+        if known_other_asic {
+            return false;
         }
         sysfs_root.join("bus/i2c/devices/16-0054").exists()
             && !sysfs_root.join("bus/i2c/devices/20-0054").exists()
@@ -361,6 +404,32 @@ impl SwitchBoard for QctT7032Ix7 {
         &NON_PORT_VALID_BITS
     }
 
+    fn validate_cages(&self, cages: &[CageConfig]) -> Result<(), String> {
+        for cc in cages {
+            let Some(wiring) = self.cage_wiring(cc.cage) else {
+                return Err(format!("IX7 unknown cage {}", cc.cage));
+            };
+            let sub_count: u8 = match cc.split {
+                CageSplit::Unfanned1x => 1,
+                CageSplit::Split2x => 2,
+                CageSplit::Split4x => 4,
+            };
+            for s in 0..sub_count {
+                let lp = wiring.lp_base + u16::from(s);
+                if self.non_port_valid_bits().contains(&lp) {
+                    return Err(format!(
+                        "IX7 cage {} ({:?}) subport {} maps to reserved logical port {} (collides with NON_PORT_VALID_BITS)",
+                        cc.cage, cc.split, s, lp
+                    ));
+                }
+                LogicalPort::try_new(i32::from(lp)).map_err(|e| {
+                    format!("IX7 cage {} ({:?}) subport {}: {}", cc.cage, cc.split, s, e)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn render_bcm_config(&self, base_bcm: &str, devlink: &DevlinkConfig) -> Result<String, String> {
         let (rendered, _) = self.render_bcm_config_and_porttab(base_bcm, devlink)?;
         Ok(rendered)
@@ -372,21 +441,28 @@ impl SwitchBoard for QctT7032Ix7 {
         devlink: &DevlinkConfig,
     ) -> Result<(String, Vec<PortEntry>), String> {
         let cages = devlink.resolve_cages()?;
+        self.validate_cages(&cages)?;
         Ok(self.render_cages_internal(base_bcm, &cages))
     }
 
     fn init_asic(&self, unit: i32, ops: &mut dyn SdkInitOps) -> Result<(), SdkError> {
         let fw = resolve_bcm56870_firmware_paths(ops.config_file(), &[])
             .map_err(|e| SdkError::new("resolve_bcm56870_firmware_paths", -7, e))?;
+        let cmh = Self::validate_fw_path_for_diag(&fw.cmh)?;
+        let cch = Self::validate_fw_path_for_diag(&fw.cch)?;
+        let ceh = Self::validate_fw_path_for_diag(&fw.ceh)?;
+        let cih = Self::validate_fw_path_for_diag(&fw.cih)?;
+        let linkscan_led_fw = Self::validate_fw_path_for_diag(&fw.linkscan_led_fw)?;
+        let custom_led = Self::validate_fw_path_for_diag(&fw.custom_led)?;
         let cmds = [
             "init soc".to_string(),
-            format!("cancun load {}", fw.cmh.display()),
-            format!("cancun load {}", fw.cch.display()),
-            format!("cancun load {}", fw.ceh.display()),
-            format!("m0 load 0 0x0 {}", fw.linkscan_led_fw.display()),
-            format!("m0 load 0 0x3800 {}", fw.custom_led.display()),
+            format!("cancun load {}", cmh),
+            format!("cancun load {}", cch),
+            format!("cancun load {}", ceh),
+            format!("m0 load 0 0x0 {}", linkscan_led_fw),
+            format!("m0 load 0 0x3800 {}", custom_led),
             "init misc".to_string(),
-            format!("cancun load {}", fw.cih.display()),
+            format!("cancun load {}", cih),
             "init mmu".to_string(),
             "init bcm".to_string(),
         ];
@@ -523,6 +599,27 @@ impl SwitchBoard for QctT7032Ix7 {
         state.status.watchdog_kicked = false;
         Ok(())
     }
+
+    fn read_qsfp_presence_mask(&self) -> Option<u32> {
+        self.read_qsfp_presence_mask_at(Path::new("/sys"))
+    }
+
+    fn read_qsfp_presence_mask_at(&self, sysfs_root: &Path) -> Option<u32> {
+        read_qsfp_cpld_presence_mask(sysfs_root, &QSFP_CPLD_BUS_ADDRS)
+    }
+
+    fn reset_qsfp_cage_hw(&self, cage: u8, pulse: bool) -> Result<String, String> {
+        self.reset_qsfp_cage_hw_at(Path::new("/sys"), cage, pulse)
+    }
+
+    fn reset_qsfp_cage_hw_at(
+        &self,
+        sysfs_root: &Path,
+        cage: u8,
+        pulse: bool,
+    ) -> Result<String, String> {
+        reset_qsfp_cpld_cage(sysfs_root, &QSFP_CPLD_BUS_ADDRS, cage, pulse)
+    }
 }
 
 #[cfg(test)]
@@ -651,7 +748,7 @@ pbmp_xport_xe.0=0x1
         );
         assert_eq!(
             params.get("pbmp_valid.0").map(String::as_str),
-            Some("0xf88888888ff88888f22223e3fe2222222")
+            Some("0xf88888888ff88888f22223e3fe2222223")
         );
         assert_eq!(
             params.get("pbmp_oversubscribe.0").map(String::as_str),
@@ -1135,5 +1232,102 @@ pbmp_xport_xe.0=0x1
         assert_eq!(rec_ix7.ensure_ecmp_group(&mut dry_ix7, paths_a).unwrap().as_raw(), 202_304);
         assert_eq!(rec_ix7.ensure_ecmp_group(&mut dry_ix7, paths_b).unwrap().as_raw(), 202_306);
         assert_eq!(rec_ix7.ensure_ecmp_group(&mut dry_ix7, paths_c).unwrap().as_raw(), 202_308);
+    }
+
+    #[test]
+    fn ix7_validate_cages_rejects_reserved_port_collisions_on_cages_16_and_28() {
+        let intf = parse_interfaces_text_with_base("", Path::new("/etc/network")).unwrap();
+        for bad_devlink in [
+            "port split swp16 count 4\n",
+            "port split swp28 count 2\n",
+            "port split swp28 count 4\n",
+        ] {
+            let splits = parse_devlink_conf(bad_devlink).unwrap();
+            let devlink = DevlinkConfig::from_parts(splits, intf.clone());
+            let err = QctT7032Ix7
+                .render_bcm_config_and_porttab("riot_enable=1\n", &devlink)
+                .unwrap_err();
+            assert!(
+                err.contains("NON_PORT_VALID_BITS"),
+                "expected collision error for '{}', got '{}'",
+                bad_devlink.trim(),
+                err
+            );
+        }
+
+        // Cage 16 2x (lps 61, 62) and Cage 28 1x (lp 127) remain legal
+        let splits_ok = parse_devlink_conf("port split swp16 count 2\n").unwrap();
+        let devlink_ok = DevlinkConfig::from_parts(splits_ok, intf);
+        let (_, porttab) = QctT7032Ix7
+            .render_bcm_config_and_porttab("riot_enable=1\n", &devlink_ok)
+            .unwrap();
+        assert!(porttab.iter().any(|p| p.linux_intf == "swp16s0" && p.logical_port.as_raw() == 61));
+        assert!(porttab.iter().any(|p| p.linux_intf == "swp16s1" && p.logical_port.as_raw() == 62));
+        assert!(porttab.iter().any(|p| p.linux_intf == "swp28" && p.logical_port.as_raw() == 127));
+    }
+
+    #[test]
+    fn ix7_matches_sysfs_ignores_unrelated_broadcom_pci_devices() {
+        let root = std::env::temp_dir().join(format!("lypy-ix7-non-asic-pci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Unrelated Broadcom NIC (e.g. BCM5720 0x14e4:0x165f) + IX7 ONIE EEPROM 16-0054
+        let nic = root.join("bus/pci/devices/0000:01:00.0");
+        fs::create_dir_all(&nic).unwrap();
+        fs::write(nic.join("vendor"), b"0x14e4\n").unwrap();
+        fs::write(nic.join("device"), b"0x165f\n").unwrap();
+        fs::create_dir_all(root.join("bus/i2c/devices/16-0054")).unwrap();
+
+        assert!(QctT7032Ix7.matches_sysfs_at(&root));
+        assert!(!QctT7032Ix1.matches_sysfs_at(&root));
+        assert_eq!(detect_board_from_sysfs_at(&root).id(), QctT7032Ix7.id());
+
+        // Adding explicit Tomahawk ASIC (0xb960) overrides I2C fallback
+        let asic = root.join("bus/pci/devices/0000:02:00.0");
+        fs::create_dir_all(&asic).unwrap();
+        fs::write(asic.join("vendor"), b"0x14e4\n").unwrap();
+        fs::write(asic.join("device"), b"0xb960\n").unwrap();
+        assert!(!QctT7032Ix7.matches_sysfs_at(&root));
+        assert!(QctT7032Ix1.matches_sysfs_at(&root));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ix7_init_asic_rejects_unsafe_firmware_paths() {
+        let root = std::env::temp_dir().join(format!("lypy-ix7-bad fw;path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cfg_file = root.join("config.bcm");
+        fs::write(&cfg_file, b"").unwrap();
+        for f in [
+            "bcm56870_a0_cmh.pkg",
+            "bcm56870_a0_cch.pkg",
+            "bcm56870_a0_ceh.pkg",
+            "bcm56870_a0_cih.pkg",
+            "linkscan_led_fw.bin",
+            "custom_led.bin",
+        ] {
+            fs::write(root.join(f), b"blob").unwrap();
+        }
+
+        struct NoopOps(String);
+        impl SdkInitOps for NoopOps {
+            fn config_file(&self) -> &str {
+                &self.0
+            }
+            fn system_init(&mut self, _unit: i32) -> Result<(), SdkError> {
+                Ok(())
+            }
+            fn run_diag_cmd(&mut self, _unit: i32, _cmd: &str) -> Result<(), SdkError> {
+                panic!("run_diag_cmd must not execute on unsafe firmware path");
+            }
+        }
+        let mut ops = NoopOps(cfg_file.to_string_lossy().into_owned());
+        let err = QctT7032Ix7.init_asic(0, &mut ops).unwrap_err();
+        assert_eq!(err.code, -4);
+        assert!(err.detail.contains("unsafe characters"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

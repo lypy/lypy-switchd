@@ -57,10 +57,26 @@ impl Default for SflowConfig {
 }
 
 impl SflowConfig {
-    pub fn load_from_disk(path: &Path) -> Self {
+    pub fn try_load_from_disk(path: &Path) -> Result<Option<Self>, String> {
         match fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text),
-            Err(_) => Self::default(),
+            Ok(text) => Self::parse_strict(&text).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read {}: {}", path.display(), e)),
+        }
+    }
+
+    pub fn load_from_disk(path: &Path) -> Self {
+        match Self::try_load_from_disk(path) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => Self::default(),
+            Err(e) => {
+                eprintln!(
+                    "ERROR: malformed sFlow config {}: {} (disabling sFlow)",
+                    path.display(),
+                    e
+                );
+                Self::default()
+            }
         }
     }
 
@@ -75,78 +91,49 @@ impl SflowConfig {
         Self::load_from_disk(&legacy)
     }
 
-    /// Parse host-sflow `sflow { ... }` configuration syntax.
-    pub fn parse(contents: &str) -> Self {
+    /// Strictly parse host-sflow `sflow { ... }` configuration syntax with a
+    /// brace/semicolon/whitespace tokenizer, failing closed on malformed input.
+    pub fn parse_strict(contents: &str) -> Result<Self, String> {
+        let tokens = tokenize_sflow_conf(contents);
         let mut cfg = Self::default();
-        let mut in_collector = false;
-        let mut coll_ip: Option<IpAddr> = None;
-        let mut coll_port: u16 = DEFAULT_SFLOW_PORT;
+        let mut pos = 0usize;
 
-        let flush_collector = |cfg: &mut Self, ip: &mut Option<IpAddr>, port: &mut u16| {
-            if let Some(addr) = ip.take() {
-                cfg.collectors.push(SocketAddr::new(addr, *port));
-            }
-            *port = DEFAULT_SFLOW_PORT;
-        };
-
-        for raw_line in contents.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-
-            if line.starts_with("collector") {
-                in_collector = true;
-                coll_ip = None;
-                coll_port = DEFAULT_SFLOW_PORT;
-                let rest = line.trim_start_matches("collector").trim();
-                let inner = rest.trim_start_matches('{').trim();
-                let closed = inner.ends_with('}');
-                let body = inner.trim_end_matches('}').trim();
-                parse_collector_kvs(body, &mut coll_ip, &mut coll_port);
-                if closed {
-                    flush_collector(&mut cfg, &mut coll_ip, &mut coll_port);
-                    in_collector = false;
+        while pos < tokens.len() {
+            match &tokens[pos] {
+                SflowToken::Semicolon => {
+                    pos += 1;
                 }
-                continue;
-            }
-
-            if in_collector {
-                let closed = line.contains('}');
-                let body = line.trim_start_matches('{').trim_end_matches('}').trim();
-                parse_collector_kvs(body, &mut coll_ip, &mut coll_port);
-                if closed {
-                    flush_collector(&mut cfg, &mut coll_ip, &mut coll_port);
-                    in_collector = false;
+                SflowToken::RBrace => {
+                    return Err("unexpected '}' at top level".to_string());
                 }
-                continue;
-            }
-
-            if let Some((k, v)) = line.split_once('=') {
-                let key = k.trim();
-                let val = v.trim().trim_end_matches(';').trim();
-                match key {
-                    "agent" if !val.is_empty() => cfg.agent = val.to_string(),
-                    "sampling" => {
-                        if let Ok(n) = val.parse::<u32>() {
-                            cfg.sampling_rate = n;
-                        }
+                SflowToken::Word(w) if w == "sflow" => {
+                    pos += 1;
+                    if !matches!(tokens.get(pos), Some(SflowToken::LBrace)) {
+                        return Err("expected '{' after 'sflow'".to_string());
                     }
-                    "polling" => {
-                        if let Ok(n) = val.parse::<u32>() {
-                            cfg.polling_secs = n;
-                        }
-                    }
-                    "header" => {
-                        if let Ok(n) = val.parse::<usize>() {
-                            cfg.header_bytes = n.clamp(64, 256);
-                        }
-                    }
-                    _ => {}
+                    pos += 1;
+                    parse_sflow_block(&tokens, &mut pos, &mut cfg, true)?;
+                }
+                SflowToken::Word(_) => {
+                    parse_sflow_statement(&tokens, &mut pos, &mut cfg)?;
+                }
+                other => {
+                    return Err(format!("unexpected token {:?} at top level", other));
                 }
             }
         }
-        cfg
+        Ok(cfg)
+    }
+
+    /// Parse host-sflow `sflow { ... }` configuration syntax, returning defaults on error.
+    pub fn parse(contents: &str) -> Self {
+        match Self::parse_strict(contents) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("WARN: malformed sFlow config: {} (using defaults)", e);
+                Self::default()
+            }
+        }
     }
 
     pub fn has_collectors(&self) -> bool {
@@ -154,30 +141,225 @@ impl SflowConfig {
     }
 }
 
-fn parse_collector_kvs(body: &str, ip: &mut Option<IpAddr>, port: &mut u16) {
-    let normalised = body
-        .replace(" = ", "=")
-        .replace("= ", "=")
-        .replace(" =", "=");
-    for tok in normalised.split_whitespace() {
-        let tok = tok.trim_matches(|c| c == '{' || c == '}' || c == ';');
-        if let Some((k, v)) = tok.split_once('=') {
-            match k.trim() {
-                "ip" => {
-                    if let Ok(parsed) = v.trim().parse::<IpAddr>() {
-                        *ip = Some(parsed);
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SflowToken {
+    LBrace,
+    RBrace,
+    Equals,
+    Semicolon,
+    Word(String),
+}
+
+fn tokenize_sflow_conf(contents: &str) -> Vec<SflowToken> {
+    let mut out = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("");
+        let mut word = String::new();
+        let flush_word = |word: &mut String, out: &mut Vec<SflowToken>| {
+            if !word.is_empty() {
+                out.push(SflowToken::Word(std::mem::take(word)));
+            }
+        };
+        for ch in line.chars() {
+            match ch {
+                '{' => {
+                    flush_word(&mut word, &mut out);
+                    out.push(SflowToken::LBrace);
+                }
+                '}' => {
+                    flush_word(&mut word, &mut out);
+                    out.push(SflowToken::RBrace);
+                }
+                '=' => {
+                    flush_word(&mut word, &mut out);
+                    out.push(SflowToken::Equals);
+                }
+                ';' => {
+                    flush_word(&mut word, &mut out);
+                    out.push(SflowToken::Semicolon);
+                }
+                c if c.is_whitespace() => {
+                    flush_word(&mut word, &mut out);
+                }
+                c => word.push(c),
+            }
+        }
+        flush_word(&mut word, &mut out);
+    }
+    out
+}
+
+fn skip_balanced_block(tokens: &[SflowToken], pos: &mut usize, block_name: &str) -> Result<(), String> {
+    let mut depth = 1usize;
+    while *pos < tokens.len() {
+        match tokens[*pos] {
+            SflowToken::LBrace => depth += 1,
+            SflowToken::RBrace => {
+                depth -= 1;
+                *pos += 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+                continue;
+            }
+            _ => {}
+        }
+        *pos += 1;
+    }
+    Err(format!("unterminated '{}' block: missing '}}'", block_name))
+}
+
+fn parse_collector_block(tokens: &[SflowToken], pos: &mut usize, cfg: &mut SflowConfig) -> Result<(), String> {
+    let mut coll_ip: Option<IpAddr> = None;
+    let mut coll_port: u16 = DEFAULT_SFLOW_PORT;
+
+    while *pos < tokens.len() {
+        match &tokens[*pos] {
+            SflowToken::Semicolon => {
+                *pos += 1;
+            }
+            SflowToken::RBrace => {
+                *pos += 1;
+                let addr = coll_ip.ok_or_else(|| "collector block missing 'ip'".to_string())?;
+                cfg.collectors.push(SocketAddr::new(addr, coll_port));
+                return Ok(());
+            }
+            SflowToken::Word(key) => {
+                let key = key.clone();
+                *pos += 1;
+                if !matches!(tokens.get(*pos), Some(SflowToken::Equals)) {
+                    return Err(format!("expected '=' after collector key '{}'", key));
+                }
+                *pos += 1;
+                let Some(SflowToken::Word(val)) = tokens.get(*pos) else {
+                    return Err(format!("expected value for collector key '{}'", key));
+                };
+                let val = val.as_str();
+                *pos += 1;
+                match key.as_str() {
+                    "ip" => {
+                        let parsed = val
+                            .parse::<IpAddr>()
+                            .map_err(|_| format!("invalid collector ip '{}'", val))?;
+                        coll_ip = Some(parsed);
+                    }
+                    "udpport" | "port" => {
+                        let p = val
+                            .parse::<u16>()
+                            .map_err(|_| format!("invalid collector port '{}'", val))?;
+                        if p == 0 {
+                            return Err("collector port must be non-zero".to_string());
+                        }
+                        coll_port = p;
+                    }
+                    other => {
+                        return Err(format!("unknown collector directive '{}'", other));
                     }
                 }
-                "udpport" | "port" => {
-                    if let Ok(p) = v.trim().parse::<u16>()
-                        && p > 0
-                    {
-                        *port = p;
+            }
+            other => {
+                return Err(format!("unexpected token {:?} inside collector block", other));
+            }
+        }
+    }
+    Err("unterminated collector block: missing '}'".to_string())
+}
+
+fn parse_sflow_statement(
+    tokens: &[SflowToken],
+    pos: &mut usize,
+    cfg: &mut SflowConfig,
+) -> Result<(), String> {
+    let Some(SflowToken::Word(key)) = tokens.get(*pos) else {
+        return Err(format!("expected directive name, got {:?}", tokens.get(*pos)));
+    };
+    let key = key.clone();
+    *pos += 1;
+
+    if key == "collector" {
+        if !matches!(tokens.get(*pos), Some(SflowToken::LBrace)) {
+            return Err("expected '{' after 'collector'".to_string());
+        }
+        *pos += 1;
+        return parse_collector_block(tokens, pos, cfg);
+    }
+
+    match tokens.get(*pos) {
+        Some(SflowToken::LBrace) => {
+            *pos += 1;
+            skip_balanced_block(tokens, pos, &key)
+        }
+        Some(SflowToken::Equals) => {
+            *pos += 1;
+            let Some(SflowToken::Word(val)) = tokens.get(*pos) else {
+                return Err(format!("expected value after '{} ='", key));
+            };
+            let val = val.as_str();
+            *pos += 1;
+            match key.as_str() {
+                "agent" => {
+                    if val.is_empty() {
+                        return Err("agent value must not be empty".to_string());
                     }
+                    cfg.agent = val.to_string();
+                }
+                "sampling" => {
+                    cfg.sampling_rate = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid sampling value '{}'", val))?;
+                }
+                "polling" => {
+                    cfg.polling_secs = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid polling value '{}'", val))?;
+                }
+                "header" => {
+                    let n = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid header value '{}'", val))?;
+                    cfg.header_bytes = n.clamp(64, 256);
                 }
                 _ => {}
             }
+            Ok(())
         }
+        other => Err(format!(
+            "expected '=' or '{{' after '{}', got {:?}",
+            key, other
+        )),
+    }
+}
+
+fn parse_sflow_block(
+    tokens: &[SflowToken],
+    pos: &mut usize,
+    cfg: &mut SflowConfig,
+    expect_closing_brace: bool,
+) -> Result<(), String> {
+    while *pos < tokens.len() {
+        match &tokens[*pos] {
+            SflowToken::Semicolon => {
+                *pos += 1;
+            }
+            SflowToken::RBrace => {
+                if expect_closing_brace {
+                    *pos += 1;
+                    return Ok(());
+                }
+                return Err("unexpected '}'".to_string());
+            }
+            SflowToken::Word(_) => {
+                parse_sflow_statement(tokens, pos, cfg)?;
+            }
+            other => {
+                return Err(format!("unexpected token {:?} inside sflow block", other));
+            }
+        }
+    }
+    if expect_closing_brace {
+        Err("unterminated sflow block: missing '}'".to_string())
+    } else {
+        Ok(())
     }
 }
 
@@ -484,11 +666,13 @@ pub struct SflowExporter {
     started_at: Instant,
     datagram_seq: u32,
     flow_seq_by_ifindex: BTreeMap<u32, u32>,
+    sample_pool_by_ifindex: BTreeMap<u32, u32>,
     cntr_seq_by_ifindex: BTreeMap<u32, u32>,
     sock_v4: Option<UdpSocket>,
     sock_v6: Option<UdpSocket>,
     bound_vrf: Option<BoundVrfDevice>,
     bind_device: fn(&UdpSocket, &str) -> Result<(), String>,
+    send_err_count: u64,
 }
 
 impl SflowExporter {
@@ -498,11 +682,13 @@ impl SflowExporter {
             started_at: Instant::now(),
             datagram_seq: 0,
             flow_seq_by_ifindex: BTreeMap::new(),
+            sample_pool_by_ifindex: BTreeMap::new(),
             cntr_seq_by_ifindex: BTreeMap::new(),
             sock_v4: None,
             sock_v6: None,
             bound_vrf: None,
             bind_device: bind_socket_to_device,
+            send_err_count: 0,
         }
     }
 
@@ -510,8 +696,16 @@ impl SflowExporter {
         &self.config
     }
 
+    pub fn send_error_count(&self) -> u64 {
+        self.send_err_count
+    }
+
+    pub fn wrap_uptime_ms(elapsed_ms: u128) -> u32 {
+        (elapsed_ms & 0xffff_ffff) as u32
+    }
+
     fn uptime_ms(&self) -> u32 {
-        self.started_at.elapsed().as_millis().min(u32::MAX as u128) as u32
+        Self::wrap_uptime_ms(self.started_at.elapsed().as_millis())
     }
 
     pub fn ensure_sockets(&mut self, vrf_ifindex: Option<NonZeroU32>) -> Result<(), String> {
@@ -601,10 +795,19 @@ impl SflowExporter {
                     SocketAddr::V4(_) => self.sock_v4.as_ref(),
                     SocketAddr::V6(_) => self.sock_v6.as_ref(),
                 };
-                if let Some(s) = sock
-                    && s.send_to(dgram, collector).is_ok()
-                {
-                    sent += 1;
+                if let Some(s) = sock {
+                    match s.send_to(dgram, collector) {
+                        Ok(_) => sent += 1,
+                        Err(e) => {
+                            self.send_err_count = self.send_err_count.wrapping_add(1);
+                            if self.send_err_count == 1 || self.send_err_count % 1000 == 0 {
+                                eprintln!(
+                                    "WARN: sFlow send_to({}) failed (total errors={}): {}",
+                                    collector, self.send_err_count, e
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -620,6 +823,10 @@ impl SflowExporter {
         drops: u32,
     ) -> Result<usize, String> {
         if packets.is_empty() || !self.config.has_collectors() || self.config.sampling_rate == 0 {
+            return Ok(0);
+        }
+        self.ensure_sockets(agent.vrf_ifindex)?;
+        if self.sock_v4.is_none() && self.sock_v6.is_none() {
             return Ok(0);
         }
         let mut encoded = Vec::with_capacity(packets.len());
@@ -638,7 +845,9 @@ impl SflowExporter {
             }
             let seq = self.flow_seq_by_ifindex.entry(ifindex).or_insert(0);
             *seq = seq.wrapping_add(1);
-            let sample_pool = seq.saturating_mul(self.config.sampling_rate);
+            let pool = self.sample_pool_by_ifindex.entry(ifindex).or_insert(0);
+            *pool = pool.wrapping_add(self.config.sampling_rate);
+            let sample_pool = *pool;
             encoded.push(encode_flow_sample(&FlowSampleData {
                 sequence_number: *seq,
                 ifindex,
@@ -670,6 +879,10 @@ impl SflowExporter {
         snapshots: &[PortCounterSnapshot],
     ) -> Result<usize, String> {
         if snapshots.is_empty() || !self.config.has_collectors() || self.config.polling_secs == 0 {
+            return Ok(0);
+        }
+        self.ensure_sockets(agent.vrf_ifindex)?;
+        if self.sock_v4.is_none() && self.sock_v6.is_none() {
             return Ok(0);
         }
         let mut encoded = Vec::with_capacity(snapshots.len());
@@ -950,5 +1163,180 @@ sflow {
         assert!(default_exp.sock_v4.is_some());
         assert_eq!(default_exp.bound_vrf, None);
         assert_eq!(BIND_CALLS.with(|c| c.borrow().len()), 3);
+    }
+
+    #[test]
+    fn tokenizer_handles_semicolons_tabs_single_line_and_rejects_malformed() {
+        let single_line =
+            "sflow { agent = internet; sampling = 512;\tcollector { ip = 1.2.3.4 }; collector {\tip\t=\t2001:db8::9;\tudpport = 6345; }; collector_foo { ip = 9.9.9.9 }; }";
+        let cfg = SflowConfig::parse_strict(single_line).unwrap();
+        assert_eq!(cfg.agent, "internet");
+        assert_eq!(cfg.sampling_rate, 512);
+        assert_eq!(
+            cfg.collectors,
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 6343),
+                SocketAddr::new(IpAddr::V6("2001:db8::9".parse().unwrap()), 6345),
+            ]
+        );
+
+        // Collector at EOF with no trailing newline
+        let eof_conf = "collector { ip = 10.0.0.1 }";
+        let eof_cfg = SflowConfig::parse_strict(eof_conf).unwrap();
+        assert_eq!(
+            eof_cfg.collectors,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 6343)]
+        );
+
+        // Malformed configs must fail closed
+        for bad in [
+            "sflow { collector { ip = 1.2.3.4",
+            "sflow { collector { ip = not-an-ip } }",
+            "sflow { collector { udpport = 6343 } }",
+            "sflow { collector { ip = 1.2.3.4 udpport = 0 } }",
+            "sflow { sampling = abc }",
+            "sflow { agent = internet } }",
+            "sflow { collector = 1.2.3.4 }",
+            "sflow { bare_garbage }",
+        ] {
+            assert!(
+                SflowConfig::parse_strict(bad).is_err(),
+                "expected parse_strict to reject: {}",
+                bad
+            );
+        }
+
+        // try_load_from_disk returns Ok(None) on NotFound and Err on malformed file
+        let root = std::env::temp_dir().join(format!("lypy-sflow-disk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(
+            SflowConfig::try_load_from_disk(&root.join("missing.conf")).unwrap(),
+            None
+        );
+        let bad_path = root.join("bad.conf");
+        fs::write(&bad_path, "sflow { collector { ip = broken } }").unwrap();
+        assert!(SflowConfig::try_load_from_disk(&bad_path).is_err());
+        assert!(!SflowConfig::load_from_disk(&bad_path).has_collectors());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sample_pool_and_uptime_wrap_modulo_2_to_32() {
+        assert_eq!(SflowExporter::wrap_uptime_ms(0), 0);
+        assert_eq!(SflowExporter::wrap_uptime_ms(u32::MAX as u128), u32::MAX);
+        assert_eq!(SflowExporter::wrap_uptime_ms((u32::MAX as u128) + 1), 0);
+        assert_eq!(SflowExporter::wrap_uptime_ms((1u128 << 32) + 42), 42);
+
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let collector_addr = rx.local_addr().unwrap();
+
+        let cfg = SflowConfig {
+            agent: String::new(),
+            collectors: vec![collector_addr],
+            sampling_rate: 1000,
+            ..SflowConfig::default()
+        };
+        let mut exp = SflowExporter::new(cfg);
+        exp.sample_pool_by_ifindex.insert(50, u32::MAX - 500);
+
+        let lp = LogicalPort::try_new(1).unwrap();
+        let mut port_ifindex = BTreeMap::new();
+        port_ifindex.insert(lp, 50);
+        let vlan_actions = BTreeMap::new();
+
+        let agent = SflowAgentContext {
+            agent_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            vrf_ifindex: None,
+        };
+        let sent = exp
+            .export_flow_samples(
+                agent,
+                vec![RawSampledPacket {
+                    rx_port: lp,
+                    wire_len: 64,
+                    header: vec![0xaa; 20],
+                }],
+                &port_ifindex,
+                &vlan_actions,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sent, 1);
+        // (u32::MAX - 500).wrapping_add(1000) == 499
+        assert_eq!(exp.sample_pool_by_ifindex.get(&50), Some(&499));
+
+        let mut buf = [0u8; 512];
+        let n = rx.recv(&mut buf).unwrap();
+        // IPv4 datagram header is 28 bytes; flow sample header has:
+        // [0..4] type=1, [4..8] len, [8..12] seq, [12..16] source_id, [16..20] sampling_rate, [20..24] sample_pool
+        assert!(n >= 28 + 24);
+        let wire_pool = u32::from_be_bytes(buf[28 + 20..28 + 24].try_into().unwrap());
+        assert_eq!(wire_pool, 499);
+    }
+
+    #[test]
+    fn unbound_sockets_preserve_datagram_and_sample_sequences() {
+        let cfg = SflowConfig {
+            agent: "internet".to_string(),
+            collectors: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6343)],
+            sampling_rate: 1000,
+            polling_secs: 30,
+            ..SflowConfig::default()
+        };
+        let mut exp = SflowExporter::new(cfg);
+        let lp = LogicalPort::try_new(1).unwrap();
+        let mut port_ifindex = BTreeMap::new();
+        port_ifindex.insert(lp, 50);
+        let vlan_actions = BTreeMap::new();
+
+        let unbound_agent = SflowAgentContext {
+            agent_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            vrf_ifindex: None,
+        };
+
+        let sent_flow = exp
+            .export_flow_samples(
+                unbound_agent,
+                vec![RawSampledPacket {
+                    rx_port: lp,
+                    wire_len: 64,
+                    header: vec![0xaa; 20],
+                }],
+                &port_ifindex,
+                &vlan_actions,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sent_flow, 0);
+        assert_eq!(exp.datagram_seq, 0);
+        assert!(exp.flow_seq_by_ifindex.is_empty());
+        assert!(exp.sample_pool_by_ifindex.is_empty());
+
+        let snap = PortCounterSnapshot {
+            ifindex: 50,
+            if_speed: 10_000_000_000,
+            admin_up: true,
+            oper_up: true,
+            in_octets: 0,
+            in_ucast_pkts: 0,
+            in_multicast_pkts: 0,
+            in_broadcast_pkts: 0,
+            in_discards: 0,
+            in_errors: 0,
+            out_octets: 0,
+            out_ucast_pkts: 0,
+            out_multicast_pkts: 0,
+            out_broadcast_pkts: 0,
+            out_discards: 0,
+            out_errors: 0,
+        };
+        let sent_cntr = exp
+            .export_counter_samples(unbound_agent, &[snap])
+            .unwrap();
+        assert_eq!(sent_cntr, 0);
+        assert_eq!(exp.datagram_seq, 0);
+        assert!(exp.cntr_seq_by_ifindex.is_empty());
     }
 }

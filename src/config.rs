@@ -6,7 +6,6 @@ use crate::boards::{
     SwitchBoard, detect_board_from_bcm_params, detect_board_from_config_bcm,
     find_board_from_bcm_params,
 };
-use crate::platform::parse_port_cage_and_subport;
 use crate::types::LogicalPort;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +57,7 @@ impl RefConfig {
         let intf_path = ref_dir.join("etc/network/interfaces");
 
         let intf_cfg = if intf_path.exists() {
-            parse_interfaces_file(&intf_path)?
+            parse_interfaces_file_with_root(&intf_path, ref_dir)?
         } else {
             InterfacesPortConfig::default()
         };
@@ -86,7 +85,7 @@ impl RefConfig {
 
         let mut port_attrs = BTreeMap::new();
         for p in &porttab {
-            if let Some((cage, sub)) = parse_port_cage_and_subport(&p.linux_intf)
+            if let Some((cage, sub)) = parse_swp_cage_and_subport(&p.linux_intf)
                 && let Some(attrs) = intf_cfg.port_attrs.get(&(cage, sub))
             {
                 port_attrs.insert(p.linux_intf.clone(), attrs.clone());
@@ -230,16 +229,36 @@ impl DevlinkConfig {
     }
 }
 
-fn strip_port_prefix(ifname: &str) -> Option<&str> {
-    ["swp", "eno", "ens", "eth", "p"]
-        .into_iter()
-        .find_map(|prefix| ifname.strip_prefix(prefix))
+pub fn parse_swp_cage_and_subport(ifname: &str) -> Option<(u8, u8)> {
+    if ifname.contains('.') {
+        return None;
+    }
+    let rest = ifname.strip_prefix("swp")?;
+    let (cage, subport) = if let Some((cage_s, sub_s)) = rest.split_once('s') {
+        if cage_s.is_empty()
+            || !cage_s.bytes().all(|b| b.is_ascii_digit())
+            || sub_s.is_empty()
+            || !sub_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        (cage_s.parse::<u8>().ok()?, sub_s.parse::<u8>().ok()?)
+    } else {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (rest.parse::<u8>().ok()?, 0u8)
+    };
+    if !(1..=32).contains(&cage) || subport > 3 {
+        return None;
+    }
+    Some((cage, subport))
 }
 
 fn parse_intf_port_token(tok: &str) -> Option<(u8, Option<u8>)> {
     let base = tok.split('.').next().unwrap_or(tok);
-    let (cage, subport) = parse_port_cage_and_subport(base)?;
-    let rest = strip_port_prefix(base)?;
+    let (cage, subport) = parse_swp_cage_and_subport(base)?;
+    let rest = base.strip_prefix("swp")?;
     if rest.contains('s') {
         Some((cage, Some(subport)))
     } else {
@@ -263,14 +282,14 @@ pub fn parse_devlink_conf(text: &str) -> Result<BTreeMap<u8, CageSplit>, String>
             ));
         }
         let ifname = tokens[2];
-        let (cage, subport) = parse_port_cage_and_subport(ifname).ok_or_else(|| {
+        let (cage, subport) = parse_swp_cage_and_subport(ifname).ok_or_else(|| {
             format!(
-                "devlink.conf line {}: invalid switch port '{}'",
+                "devlink.conf line {}: invalid switch port '{}' (expected swp1..=swp32)",
                 idx + 1,
                 ifname
             )
         })?;
-        let rest = strip_port_prefix(ifname).unwrap_or("");
+        let rest = ifname.strip_prefix("swp").unwrap_or("");
         if subport != 0 || rest.contains('s') {
             return Err(format!(
                 "devlink.conf line {}: port split requires unfanned cage name, got subport '{}'",
@@ -301,22 +320,34 @@ pub fn parse_devlink_conf(text: &str) -> Result<BTreeMap<u8, CageSplit>, String>
 }
 
 fn infer_sys_root(base_dir: &Path) -> PathBuf {
-    if base_dir.ends_with("etc/network/interfaces.d") {
-        base_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/"))
-    } else if base_dir.ends_with("etc/network") {
-        base_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/"))
-    } else {
-        PathBuf::from("/")
+    for anc in base_dir.ancestors() {
+        if anc.ends_with("etc/network") {
+            if let Some(root) = anc.parent().and_then(|p| p.parent()) {
+                if !root.as_os_str().is_empty() {
+                    return root.to_path_buf();
+                }
+                return PathBuf::from(".");
+            }
+        }
     }
+    PathBuf::from("/")
+}
+
+fn check_within_sys_root(resolved: &Path, sys_root: &Path, orig: &str) -> Result<(), String> {
+    if sys_root == Path::new("/") {
+        return Ok(());
+    }
+    if let (Ok(canon_root), Ok(canon_target)) = (fs::canonicalize(sys_root), fs::canonicalize(resolved))
+        && !canon_target.starts_with(&canon_root)
+    {
+        return Err(format!(
+            "interfaces: include '{}' (resolved to '{}') escapes root '{}'",
+            orig,
+            canon_target.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_include_path(pattern: &str, base_dir: &Path, sys_root: &Path) -> PathBuf {
@@ -368,12 +399,13 @@ fn join_logical_lines(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut acc = String::new();
     for raw_line in text.lines() {
-        let trimmed_end = raw_line.trim_end();
+        let uncommented = raw_line.split('#').next().unwrap_or("");
+        let trimmed_end = uncommented.trim_end();
         if let Some(prefix) = trimmed_end.strip_suffix('\\') {
             acc.push_str(prefix);
             acc.push(' ');
         } else {
-            acc.push_str(raw_line);
+            acc.push_str(uncommented);
             out.push(std::mem::take(&mut acc));
         }
     }
@@ -393,8 +425,8 @@ fn parse_interfaces_recursive(
     let mut current_physical_port: Option<(u8, u8)> = None;
 
     for line in join_logical_lines(text) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
             continue;
         }
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -411,9 +443,14 @@ fn parse_interfaces_recursive(
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
-                    if fname.contains('*') || fname.contains('?') {
+                    let is_glob = pat.contains('*')
+                        || pat.contains('?')
+                        || fname.contains('*')
+                        || fname.contains('?');
+                    if is_glob {
                         if let Some(parent) = resolved.parent() {
                             if parent.is_dir() {
+                                check_within_sys_root(parent, sys_root, pat)?;
                                 let mut matched: Vec<PathBuf> = fs::read_dir(parent)
                                     .map_err(|e| format!("read_dir {}: {}", parent.display(), e))?
                                     .flatten()
@@ -428,6 +465,7 @@ fn parse_interfaces_recursive(
                                     .collect();
                                 matched.sort();
                                 for inc in matched {
+                                    check_within_sys_root(&inc, sys_root, pat)?;
                                     let canon = fs::canonicalize(&inc).unwrap_or_else(|_| inc.clone());
                                     if visited.insert(canon) {
                                         let sub_txt = fs::read_to_string(&inc)
@@ -439,6 +477,7 @@ fn parse_interfaces_recursive(
                             }
                         }
                     } else if resolved.is_file() {
+                        check_within_sys_root(&resolved, sys_root, pat)?;
                         let canon = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
                         if visited.insert(canon) {
                             let sub_txt = fs::read_to_string(&resolved)
@@ -446,6 +485,12 @@ fn parse_interfaces_recursive(
                             let sub_base = resolved.parent().unwrap_or(base_dir);
                             parse_interfaces_recursive(&sub_txt, sub_base, sys_root, visited, out)?;
                         }
+                    } else {
+                        return Err(format!(
+                            "interfaces: source target '{}' (resolved to '{}') does not exist or is not a file",
+                            pat,
+                            resolved.display()
+                        ));
                     }
                 }
             }
@@ -454,6 +499,7 @@ fn parse_interfaces_recursive(
                 for dir_tok in &tokens[1..] {
                     let resolved = resolve_include_path(dir_tok, base_dir, sys_root);
                     if resolved.is_dir() {
+                        check_within_sys_root(&resolved, sys_root, dir_tok)?;
                         let mut files: Vec<PathBuf> = fs::read_dir(&resolved)
                             .map_err(|e| format!("read_dir {}: {}", resolved.display(), e))?
                             .flatten()
@@ -474,6 +520,7 @@ fn parse_interfaces_recursive(
                             .collect();
                         files.sort();
                         for inc in files {
+                            check_within_sys_root(&inc, sys_root, dir_tok)?;
                             let canon = fs::canonicalize(&inc).unwrap_or_else(|_| inc.clone());
                             if visited.insert(canon) {
                                 let sub_txt = fs::read_to_string(&inc)
@@ -531,10 +578,10 @@ fn parse_interfaces_recursive(
                     if tokens.len() < 2 {
                         return Err(format!("interfaces: link-autoneg missing value on cage {}", key.0));
                     }
-                    let an = match tokens[1] {
+                    let an = match tokens[1].to_ascii_lowercase().as_str() {
                         "on" | "true" | "yes" | "1" => true,
                         "off" | "false" | "no" | "0" => false,
-                        other => return Err(format!("interfaces: invalid link-autoneg '{}'", other)),
+                        _ => return Err(format!("interfaces: invalid link-autoneg '{}'", tokens[1])),
                     };
                     out.port_attrs.entry(key).or_default().autoneg = Some(an);
                 }
@@ -544,10 +591,10 @@ fn parse_interfaces_recursive(
                     if tokens.len() < 2 {
                         return Err(format!("interfaces: link-duplex missing value on cage {}", key.0));
                     }
-                    let full = match tokens[1] {
+                    let full = match tokens[1].to_ascii_lowercase().as_str() {
                         "full" => true,
                         "half" => false,
-                        other => return Err(format!("interfaces: invalid link-duplex '{}'", other)),
+                        _ => return Err(format!("interfaces: invalid link-duplex '{}'", tokens[1])),
                     };
                     out.port_attrs.entry(key).or_default().duplex_full = Some(full);
                 }
@@ -572,11 +619,18 @@ fn parse_interfaces_recursive(
                     out.port_attrs.entry(key).or_default().pause = Some(pause);
                 }
             }
-            "bridge-ports" => {
+            "bridge-ports" | "bond-slaves" => {
                 for tok in &tokens[1..] {
                     if let Some(r) = parse_intf_port_token(tok) {
                         out.referenced_ports.insert(r);
                     }
+                }
+            }
+            "vlan-raw-device" => {
+                if let Some(tok) = tokens.get(1)
+                    && let Some(r) = parse_intf_port_token(tok)
+                {
+                    out.referenced_ports.insert(r);
                 }
             }
             _ => {}
@@ -646,7 +700,10 @@ pub fn parse_interfaces_text_with_base(text: &str, base_dir: &Path) -> Result<In
     Ok(out)
 }
 
-pub fn parse_interfaces_file(path: &Path) -> Result<InterfacesPortConfig, String> {
+pub fn parse_interfaces_file_with_root(
+    path: &Path,
+    sys_root: &Path,
+) -> Result<InterfacesPortConfig, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("read {}: {}", path.display(), e))?;
     let mut out = InterfacesPortConfig::default();
@@ -654,9 +711,14 @@ pub fn parse_interfaces_file(path: &Path) -> Result<InterfacesPortConfig, String
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     visited.insert(canon);
     let base_dir = path.parent().unwrap_or_else(|| Path::new("/"));
-    let sys_root = infer_sys_root(base_dir);
-    parse_interfaces_recursive(&text, base_dir, &sys_root, &mut visited, &mut out)?;
+    parse_interfaces_recursive(&text, base_dir, sys_root, &mut visited, &mut out)?;
     Ok(out)
+}
+
+pub fn parse_interfaces_file(path: &Path) -> Result<InterfacesPortConfig, String> {
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    let sys_root = infer_sys_root(base_dir);
+    parse_interfaces_file_with_root(path, &sys_root)
 }
 
 pub fn resolve_cage_configs(
@@ -796,8 +858,8 @@ fn is_per_port_bcm_key(key: &str) -> bool {
 pub(crate) fn strip_per_port_bcm_keys(base_bcm_text: &str) -> String {
     let mut out = String::with_capacity(base_bcm_text.len() + 16_384);
     for raw_line in base_bcm_text.lines() {
-        let t = raw_line.trim();
-        if !t.is_empty() && !t.starts_with('#') {
+        let t = raw_line.split('#').next().unwrap_or("").trim();
+        if !t.is_empty() {
             if let Some((k, _)) = t.split_once('=') {
                 if is_per_port_bcm_key(k) {
                     continue;
@@ -918,6 +980,79 @@ pub fn parse_running_bcm_cages(bcm_text: &str) -> BTreeMap<u8, (CageSplit, u32)>
     out
 }
 
+fn parse_running_bcm_cages_strict(
+    bcm_text: &str,
+) -> Result<BTreeMap<u8, (CageSplit, u32)>, String> {
+    let board = detect_board_from_config_bcm(bcm_text);
+    let params = parse_config_bcm(bcm_text);
+    let mut grouped: BTreeMap<u8, Vec<(u8, u32)>> = BTreeMap::new();
+    for (k, v) in &params {
+        if !k.starts_with("portmap_") {
+            continue;
+        }
+        let mut parts = v.split(':');
+        let Some(phys_lane) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+            return Err(format!(
+                "malformed running config.bcm entry '{}={}': invalid physical lane",
+                k, v
+            ));
+        };
+        let Some(speed_gbps) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            return Err(format!(
+                "malformed running config.bcm entry '{}={}': invalid speed",
+                k, v
+            ));
+        };
+        if speed_gbps == 0 {
+            return Err(format!(
+                "malformed running config.bcm entry '{}={}': speed must be > 0",
+                k, v
+            ));
+        }
+        let Some((wiring, offset)) = board.cage_by_phys_lane(phys_lane) else {
+            return Err(format!(
+                "malformed running config.bcm entry '{}={}': physical lane {} does not map to a board cage",
+                k, v, phys_lane
+            ));
+        };
+        grouped.entry(wiring.cage).or_default().push((offset, speed_gbps));
+    }
+
+    let mut out = BTreeMap::new();
+    for (cage, mut entries) in grouped {
+        entries.sort_by_key(|&(off, _)| off);
+        let split = match entries.len() {
+            1 => CageSplit::Unfanned1x,
+            2 => CageSplit::Split2x,
+            4 => CageSplit::Split4x,
+            other => {
+                return Err(format!(
+                    "malformed running config.bcm cage {}: unexpected subport count {} (expected 1, 2, or 4)",
+                    cage, other
+                ));
+            }
+        };
+        for w in entries.windows(2) {
+            if w[0].0 == w[1].0 {
+                return Err(format!(
+                    "malformed running config.bcm cage {}: duplicate physical lane offset {}",
+                    cage, w[0].0
+                ));
+            }
+        }
+        let speed0 = entries[0].1;
+        if entries.iter().any(|&(_, spd)| spd != speed0) {
+            return Err(format!(
+                "malformed running config.bcm cage {}: subports disagree on speeds {:?}",
+                cage,
+                entries.iter().map(|&(_, s)| s).collect::<Vec<_>>()
+            ));
+        }
+        out.insert(cage, (split, speed0));
+    }
+    Ok(out)
+}
+
 pub fn check_breakout_drift(
     running_bcm_path: &Path,
     devlink_path: &Path,
@@ -925,7 +1060,7 @@ pub fn check_breakout_drift(
 ) -> Result<Vec<CageDrift>, String> {
     let running_text = fs::read_to_string(running_bcm_path)
         .map_err(|e| format!("read {}: {}", running_bcm_path.display(), e))?;
-    let running = parse_running_bcm_cages(&running_text);
+    let running = parse_running_bcm_cages_strict(&running_text)?;
 
     let devlink_text = fs::read_to_string(devlink_path)
         .map_err(|e| format!("read {}: {}", devlink_path.display(), e))?;
@@ -939,16 +1074,29 @@ pub fn check_breakout_drift(
     let desired = DevlinkConfig::from_parts(splits, intf).resolve_cages()?;
 
     let mut drifts = Vec::new();
+    let mut missing_cages = Vec::new();
     for cc in desired {
-        if let Some(&r) = running.get(&cc.cage) {
-            if r != (cc.split, cc.speed_gbps) {
-                drifts.push(CageDrift {
-                    cage: cc.cage,
-                    running: r,
-                    desired: (cc.split, cc.speed_gbps),
-                });
+        match running.get(&cc.cage) {
+            Some(&r) => {
+                if r != (cc.split, cc.speed_gbps) {
+                    drifts.push(CageDrift {
+                        cage: cc.cage,
+                        running: r,
+                        desired: (cc.split, cc.speed_gbps),
+                    });
+                }
+            }
+            None => {
+                missing_cages.push(cc.cage);
             }
         }
+    }
+    if !missing_cages.is_empty() {
+        return Err(format!(
+            "running config.bcm ({}) is missing portmap entries for cage(s): {:?}",
+            running_bcm_path.display(),
+            missing_cages
+        ));
     }
     Ok(drifts)
 }
@@ -956,12 +1104,15 @@ pub fn check_breakout_drift(
 pub fn parse_config_bcm(text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if t.is_empty() {
             continue;
         }
         if let Some((k, v)) = t.split_once('=') {
-            map.insert(k.trim().to_string(), v.trim().to_string());
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_string(), v.trim().to_string());
+            }
         }
     }
     map
@@ -1121,13 +1272,17 @@ pub fn parse_rc_datapath(text: &str) -> Vec<DatapathCmd> {
 
 
 pub fn parse_mac_bytes(s: &str) -> Option<[u8; 6]> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 6 {
-        return None;
-    }
+    let mut parts = s.split(':');
     let mut out = [0u8; 6];
-    for (i, p) in parts.iter().enumerate() {
-        out[i] = u8::from_str_radix(p, 16).ok()?;
+    for slot in &mut out {
+        let p = parts.next()?;
+        if !(1..=2).contains(&p.len()) || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *slot = u8::from_str_radix(p, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
     }
     Some(out)
 }
@@ -1415,6 +1570,201 @@ iface swp32 inet manual
         let s32 = cfg.port_attrs.get("swp32").unwrap();
         assert_eq!(s32.fec, Some(PortFec::Auto));
         assert_eq!(s32.pause, Some((false, true)));
+    }
+
+    #[test]
+    fn ignores_non_swp_mgmt_interfaces_alongside_split_cages_and_supports_vlan_bond() {
+        // devlink.conf must reject non-swp names
+        for bad in [
+            "port split eth1 count 4\n",
+            "port split eth2 count 2\n",
+            "port split eno1 count 4\n",
+            "port split ens3 count 4\n",
+            "port split p1 count 4\n",
+        ] {
+            assert!(parse_devlink_conf(bad).is_err(), "expected error for '{}'", bad.trim());
+        }
+
+        let splits = parse_devlink_conf("port split swp1 count 4\nport split swp2 count 2\n").unwrap();
+        let intf_txt = "\
+auto eth1 eth2 eno1 ens3 p1 swp1s0 swp2s0
+iface eth1 inet static
+    address 10.0.0.10/24
+    link-speed 1000
+iface eth2 inet static
+    address 10.0.1.10/24
+    link-speed 1000
+iface bond0 inet manual
+    bond-slaves eth1 eth2 swp1s1
+iface vlan100 inet static
+    vlan-raw-device eth1
+iface vlan200 inet static
+    vlan-raw-device swp32
+iface swp1s0 inet manual
+    link-speed 10000
+iface swp2s0 inet manual
+    link-speed 50000
+";
+        let intf = parse_interfaces_text_with_base(intf_txt, Path::new("/etc/network")).unwrap();
+        assert!(intf.referenced_ports.contains(&(1, Some(0))));
+        assert!(intf.referenced_ports.contains(&(1, Some(1))));
+        assert!(intf.referenced_ports.contains(&(2, Some(0))));
+        assert!(intf.referenced_ports.contains(&(32, None)));
+        // eth1/eth2/eno1/ens3/p1 must NOT pollute referenced_ports or port_attrs
+        assert!(!intf.referenced_ports.contains(&(1, None)));
+        assert!(!intf.referenced_ports.contains(&(2, None)));
+        assert!(!intf.referenced_ports.contains(&(3, None)));
+        assert_eq!(intf.port_attrs.get(&(1, 0)).and_then(|a| a.speed_mbps), Some(10000));
+        assert_eq!(intf.port_attrs.get(&(2, 0)).and_then(|a| a.speed_mbps), Some(50000));
+
+        // Previously failed because eth1/eth2 collided with split cages 1 and 2
+        let cages = resolve_cage_configs(&splits, &intf).unwrap();
+        assert_eq!(cages[0].split, CageSplit::Split4x);
+        assert_eq!(cages[0].speed_gbps, 10);
+        assert_eq!(cages[1].split, CageSplit::Split2x);
+        assert_eq!(cages[1].speed_gbps, 50);
+    }
+
+    #[test]
+    fn strips_inline_hash_comments_and_parses_case_insensitive_link_attrs() {
+        let intf_txt = "\
+# comment with trailing backslash \\
+auto swp32 # WAN uplink
+iface swp32 inet manual # physical cage
+    link-speed 40000 # 40G SR4
+    link-autoneg ON # uppercase boolean
+    link-duplex FULL # uppercase duplex
+    link-fec RS # reed-solomon
+    link-pause TX on RX off # asymmetric
+";
+        let intf = parse_interfaces_text_with_base(intf_txt, Path::new("/etc/network")).unwrap();
+        assert!(intf.referenced_ports.contains(&(32, None)));
+        let attrs = intf.port_attrs.get(&(32, 0)).unwrap();
+        assert_eq!(attrs.speed_mbps, Some(40000));
+        assert_eq!(attrs.autoneg, Some(true));
+        assert_eq!(attrs.duplex_full, Some(true));
+        assert_eq!(attrs.fec, Some(PortFec::Rs));
+        assert_eq!(attrs.pause, Some((true, false)));
+
+        let bcm = "l3_alpm_enable=2 # combined mode\nportmap_130=125:40 # cage 32\n";
+        let params = parse_config_bcm(bcm);
+        assert_eq!(params.get("l3_alpm_enable").map(String::as_str), Some("2"));
+        assert_eq!(params.get("portmap_130").map(String::as_str), Some("125:40"));
+    }
+
+    #[test]
+    fn errors_on_missing_explicit_source_and_contains_nested_subdir_includes_within_root() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lypy-source-root-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("etc/network/interfaces.d/sub")).unwrap();
+
+        // 1. Missing explicit non-glob source must fail
+        let intf_missing = tmp.join("etc/network/interfaces");
+        fs::write(&intf_missing, "source /etc/network/interfaces.d/does-not-exist.intf\n").unwrap();
+        let err = parse_interfaces_file_with_root(&intf_missing, &tmp).unwrap_err();
+        assert!(err.contains("does not exist"), "unexpected error: {}", err);
+
+        // 2. Empty glob is allowed; nested subdirectory absolute include resolves inside tmp root
+        fs::write(
+            &intf_missing,
+            "source /etc/network/interfaces.d/*.nope\nsource /etc/network/interfaces.d/sub/a.intf\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("etc/network/interfaces.d/sub/a.intf"),
+            "source /etc/network/interfaces.d/b.intf\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("etc/network/interfaces.d/b.intf"),
+            "iface swp31 inet manual\n    link-speed 40000\n",
+        )
+        .unwrap();
+
+        // Verify infer_sys_root works even for nested subdirs
+        assert_eq!(
+            infer_sys_root(&tmp.join("etc/network/interfaces.d/sub")),
+            tmp
+        );
+        let parsed = parse_interfaces_file(&tmp.join("etc/network/interfaces.d/sub/a.intf")).unwrap();
+        assert_eq!(parsed.port_attrs.get(&(31, 0)).and_then(|a| a.speed_mbps), Some(40000));
+
+        let parsed_root = parse_interfaces_file_with_root(&intf_missing, &tmp).unwrap();
+        assert_eq!(parsed_root.port_attrs.get(&(31, 0)).and_then(|a| a.speed_mbps), Some(40000));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_breakout_drift_reports_missing_and_malformed_cages() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lypy-missing-cage-drift-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("etc/network")).unwrap();
+        fs::create_dir_all(tmp.join("run/lypy-switchd")).unwrap();
+
+        let devlink_path = tmp.join("etc/devlink.conf");
+        let intf_path = tmp.join("etc/network/interfaces");
+        let running_path = tmp.join("run/lypy-switchd/config.bcm");
+
+        fs::write(&devlink_path, "port split swp1 count 4\n").unwrap();
+        fs::write(&intf_path, "auto swp1s0 swp32\n").unwrap();
+
+        let splits = parse_devlink_conf("port split swp1 count 4\n").unwrap();
+        let devlink = DevlinkConfig::from_parts(splits, InterfacesPortConfig::default());
+        let full_bcm = detect_board_from_config_bcm("l3_alpm_enable=2\n")
+            .render_bcm_config("l3_alpm_enable=2\n", &devlink)
+            .unwrap();
+
+        // 1. Missing cage 32 (drop portmap_130.0) must error instead of silently passing
+        let missing_cage32: String = full_bcm
+            .lines()
+            .filter(|l| !l.starts_with("portmap_130.0="))
+            .map(|l| format!("{}\n", l))
+            .collect();
+        fs::write(&running_path, &missing_cage32).unwrap();
+        let err_missing = check_breakout_drift(&running_path, &devlink_path, &intf_path).unwrap_err();
+        assert!(err_missing.contains("32"), "expected missing cage 32 error, got: {}", err_missing);
+
+        // 2. Malformed cage 1 (only 3 subports instead of 4) must error
+        let malformed_cage1: String = full_bcm
+            .lines()
+            .filter(|l| !l.starts_with("portmap_71.0="))
+            .map(|l| format!("{}\n", l))
+            .collect();
+        fs::write(&running_path, &malformed_cage1).unwrap();
+        let err_malformed = check_breakout_drift(&running_path, &devlink_path, &intf_path).unwrap_err();
+        assert!(
+            err_malformed.contains("unexpected subport count 3"),
+            "expected malformed subport count error, got: {}",
+            err_malformed
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_mac_bytes_rejects_plus_sign_non_hex_and_bad_lengths() {
+        assert_eq!(
+            parse_mac_bytes("02:00:00:00:02:51"),
+            Some([0x02, 0x00, 0x00, 0x00, 0x02, 0x51])
+        );
+        assert_eq!(
+            parse_mac_bytes("0:a:B:1:2:ff"),
+            Some([0x00, 0x0a, 0x0b, 0x01, 0x02, 0xff])
+        );
+        assert_eq!(parse_mac_bytes("+0:a9:fc:d5:b4:51"), None);
+        assert_eq!(parse_mac_bytes("b4:+a:fc:d5:b4:51"), None);
+        assert_eq!(parse_mac_bytes("001:a9:fc:d5:b4:51"), None);
+        assert_eq!(parse_mac_bytes(":a9:fc:d5:b4:51"), None);
+        assert_eq!(parse_mac_bytes("zz:a9:fc:d5:b4:51"), None);
+        assert_eq!(parse_mac_bytes("02:00:00:00:02"), None);
+        assert_eq!(parse_mac_bytes("02:00:00:00:02:51:00"), None);
     }
 
 }

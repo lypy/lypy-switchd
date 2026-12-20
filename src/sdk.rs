@@ -90,7 +90,21 @@ pub mod ffi {
 pub const BCM_SWITCH_HASH_L3: u32 = 134;
 pub const BCM_HASH_CRC16L_ARG: i32 = 3;
 pub const BCM_LINKSCAN_MODE_SW: i32 = 1;
+pub const BCM_E_INTERNAL_CODE: i32 = -1;
+pub const BCM_E_PARAM_CODE: i32 = -4;
+pub const BCM_E_NOT_FOUND_CODE: i32 = -7;
 pub const BCM_E_UNAVAIL_CODE: i32 = -16;
+#[cfg(feature = "openbcm")]
+const BCM_IF_INVALID: c_int = -1;
+pub const BCM_MIRROR_PORT_INGRESS: u32 = 0x0000_0002;
+pub const BCM_MIRROR_PORT_EGRESS: u32 = 0x0000_0004;
+pub const HW_FRAME_MAX_BYTES: i32 = 16_383;
+pub const SFLOW_RX_COSQ: c_int = 8;
+const DIAG_CAPTURE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const DIAG_TRUNCATED_SUFFIX: &str = "\n[TRUNCATED at 2 MiB]\n";
+const RX_REASON_SAMPLE_SOURCE: usize = 60;
+const CMIC_PORT: c_int = 0;
+
 pub const BCM_STG_STP_DISABLE: i32 = 0;
 pub const BCM_STG_STP_BLOCK: i32 = 1;
 pub const BCM_STG_STP_LISTEN: i32 = 2;
@@ -165,6 +179,18 @@ unsafe extern "C" {
         cookie: *mut c_void,
         flags: u32,
     ) -> c_int;
+    fn bcm_rx_cosq_mapping_set(
+        unit: c_int,
+        index: c_int,
+        reasons: ffi::bcm_rx_reasons_t,
+        reasons_mask: ffi::bcm_rx_reasons_t,
+        int_prio: u8,
+        int_prio_mask: u8,
+        packet_type: u32,
+        packet_type_mask: u32,
+        cosq: c_int,
+    ) -> c_int;
+    fn bcm_l2_station_delete(unit: c_int, station_id: c_int) -> c_int;
     fn bcm_port_speed_get(unit: c_int, port: ffi::bcm_port_t, speed: *mut c_int) -> c_int;
     fn bcm_port_pause_set(unit: c_int, port: ffi::bcm_port_t, pause_tx: c_int, pause_rx: c_int) -> c_int;
     fn bcm_port_pause_get(unit: c_int, port: ffi::bcm_port_t, pause_tx: *mut c_int, pause_rx: *mut c_int) -> c_int;
@@ -190,7 +216,38 @@ unsafe extern "C" {
         port: ffi::bcm_port_t,
         stat_type: u32,
     ) -> c_int;
+    fn bcm_mirror_init(unit: c_int) -> c_int;
+    fn bcm_mirror_destination_destroy(unit: c_int, mirror_dest_id: c_int) -> c_int;
+    fn bcm_mirror_port_dest_add(
+        unit: c_int,
+        port: ffi::bcm_port_t,
+        flags: u32,
+        mirror_dest_id: c_int,
+    ) -> c_int;
+    fn bcm_mirror_port_dest_delete(
+        unit: c_int,
+        port: ffi::bcm_port_t,
+        flags: u32,
+        mirror_dest_id: c_int,
+    ) -> c_int;
+    fn bcm_mirror_port_dest_delete_all(
+        unit: c_int,
+        port: ffi::bcm_port_t,
+        flags: u32,
+    ) -> c_int;
 }
+
+#[cfg(feature = "openbcm")]
+static mut KNET_VECTORS: soc_knet_vectors_t = soc_knet_vectors_t {
+    kcom: kcom_chan_t {
+        open: bcm_knet_kcom_open,
+        close: bcm_knet_kcom_close,
+        send: bcm_knet_kcom_msg_send,
+        recv: bcm_knet_kcom_msg_recv,
+    },
+    irq_mask_set: bde_irq_mask_set,
+    hw_unit_get: bde_hw_unit_get,
+};
 
 #[cfg(feature = "openbcm")]
 unsafe extern "C" fn collect_knet_filter_id(
@@ -198,28 +255,56 @@ unsafe extern "C" fn collect_knet_filter_id(
     filter: *mut ffi::bcm_knet_filter_t,
     user_data: *mut c_void,
 ) -> c_int {
-    if !filter.is_null() && !user_data.is_null() {
-        unsafe {
-            let ids = &mut *(user_data as *mut Vec<c_int>);
-            let id = (*filter).id;
-            if id > 1 {
-                ids.push(id);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !filter.is_null() && !user_data.is_null() {
+            unsafe {
+                let ids = &mut *(user_data as *mut Vec<c_int>);
+                let id = (*filter).id;
+                if id > 1 {
+                    ids.push(id);
+                }
             }
         }
-    }
-    0
+        0
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(feature = "openbcm")]
 static SFLOW_RX_SENDER: Mutex<Option<mpsc::SyncSender<RawSampledPacket>>> = Mutex::new(None);
 static SFLOW_RX_DROPS: AtomicU32 = AtomicU32::new(0);
 
-pub fn take_sflow_rx_drops() -> u32 {
-    SFLOW_RX_DROPS.swap(0, Ordering::Relaxed)
+/// Cumulative wrapping count of dropped sFlow RX samples (RFC 3176 `drops` semantics).
+pub fn sflow_rx_drops_total() -> u32 {
+    SFLOW_RX_DROPS.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "openbcm")]
-const RX_REASON_SAMPLE_SOURCE: usize = 60;
+/// Returns cumulative wrapping sFlow RX drops (does not reset the counter).
+pub fn take_sflow_rx_drops() -> u32 {
+    sflow_rx_drops_total()
+}
+
+pub fn rx_reasons_has_sample_source(pbits: &[u32]) -> bool {
+    let word = RX_REASON_SAMPLE_SOURCE / 32;
+    let bit = RX_REASON_SAMPLE_SOURCE % 32;
+    word < pbits.len() && (pbits[word] & (1u32 << bit)) != 0
+}
+
+pub fn rx_reasons_has_only_sample_source(pbits: &[u32]) -> bool {
+    let word = RX_REASON_SAMPLE_SOURCE / 32;
+    let bit_mask = 1u32 << (RX_REASON_SAMPLE_SOURCE % 32);
+    if word >= pbits.len() || (pbits[word] & bit_mask) == 0 {
+        return false;
+    }
+    for (idx, &w) in pbits.iter().enumerate() {
+        let rem = if idx == word { w & !bit_mask } else { w };
+        if rem != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(feature = "openbcm")]
 const BCM_RCO_F_ALL_COS: u32 = 0x4000_0000;
 #[cfg(feature = "openbcm")]
@@ -233,47 +318,59 @@ unsafe extern "C" fn sflow_rx_trampoline(
     pkt: *mut ffi::bcm_pkt_t,
     _cookie: *mut c_void,
 ) -> ffi::bcm_rx_t {
-    if pkt.is_null() {
-        return BCM_RX_NOT_HANDLED_VAL;
-    }
-    let pkt_ref = unsafe { &*pkt };
-    let word = RX_REASON_SAMPLE_SOURCE / 32;
-    let bit = RX_REASON_SAMPLE_SOURCE % 32;
-    if word >= pkt_ref.rx_reasons.pbits.len() || (pkt_ref.rx_reasons.pbits[word] & (1u32 << bit)) == 0 {
-        return BCM_RX_NOT_HANDLED_VAL;
-    }
-    let Ok(rx_port) = LogicalPort::try_new(pkt_ref.rx_port as i32) else {
-        return BCM_RX_HANDLED_VAL;
-    };
-    let max_copy: usize = 256;
-    let mut header = Vec::with_capacity(max_copy.min(pkt_ref.pkt_len as usize));
-    if !pkt_ref.pkt_data.is_null() && pkt_ref.blk_count > 0 {
-        let blks = unsafe { std::slice::from_raw_parts(pkt_ref.pkt_data, pkt_ref.blk_count as usize) };
-        for blk in blks {
-            if header.len() >= max_copy {
-                break;
-            }
-            if !blk.data.is_null() && blk.len > 0 {
-                let take = (blk.len as usize).min(max_copy - header.len());
-                let slice = unsafe { std::slice::from_raw_parts(blk.data, take) };
-                header.extend_from_slice(slice);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if pkt.is_null() {
+            return BCM_RX_NOT_HANDLED_VAL;
+        }
+        let pkt_ref = unsafe { &*pkt };
+        if !rx_reasons_has_sample_source(&pkt_ref.rx_reasons.pbits) {
+            return BCM_RX_NOT_HANDLED_VAL;
+        }
+        // Do not swallow dual-reason control-plane packets that also happened to be sFlow-sampled.
+        if !rx_reasons_has_only_sample_source(&pkt_ref.rx_reasons.pbits) {
+            return BCM_RX_NOT_HANDLED_VAL;
+        }
+        let Ok(rx_port) = LogicalPort::try_new(pkt_ref.rx_port as i32) else {
+            return BCM_RX_HANDLED_VAL;
+        };
+        // Copy 260B so stripping a 4B internal VLAN tag still preserves a full 256B header.
+        let max_copy: usize = 260;
+        let mut header = Vec::with_capacity(max_copy.min(pkt_ref.pkt_len as usize));
+        if !pkt_ref.pkt_data.is_null() && pkt_ref.blk_count > 0 {
+            let blks = unsafe { std::slice::from_raw_parts(pkt_ref.pkt_data, pkt_ref.blk_count as usize) };
+            for blk in blks {
+                if header.len() >= max_copy {
+                    break;
+                }
+                if !blk.data.is_null() && blk.len > 0 {
+                    let take = (blk.len as usize).min(max_copy - header.len());
+                    let slice = unsafe { std::slice::from_raw_parts(blk.data, take) };
+                    header.extend_from_slice(slice);
+                }
             }
         }
-    }
-    let wire_len = pkt_ref.pkt_len as u32;
-    let payload_max = wire_len.saturating_sub(4) as usize;
-    if header.len() > payload_max && payload_max >= 14 {
-        header.truncate(payload_max);
-    }
-    if header.len() >= 14 {
-        if let Ok(guard) = SFLOW_RX_SENDER.try_lock()
-            && let Some(ref tx) = *guard
-            && tx.try_send(RawSampledPacket { rx_port, wire_len, header }).is_err()
-        {
-            SFLOW_RX_DROPS.fetch_add(1, Ordering::Relaxed);
+        let wire_len = pkt_ref.pkt_len as u32;
+        let payload_max = wire_len.saturating_sub(4) as usize;
+        if header.len() > payload_max && payload_max >= 14 {
+            header.truncate(payload_max);
         }
-    }
-    BCM_RX_HANDLED_VAL
+        if header.len() >= 14 {
+            match SFLOW_RX_SENDER.try_lock() {
+                Ok(guard) => {
+                    if let Some(ref tx) = *guard
+                        && tx.try_send(RawSampledPacket { rx_port, wire_len, header }).is_err()
+                    {
+                        SFLOW_RX_DROPS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(_) => {
+                    SFLOW_RX_DROPS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        BCM_RX_HANDLED_VAL
+    }))
+    .unwrap_or(BCM_RX_NOT_HANDLED_VAL)
 }
 
 #[cfg(feature = "openbcm")]
@@ -282,17 +379,23 @@ unsafe extern "C" fn collect_knet_netif_id(
     netif: *mut ffi::bcm_knet_netif_t,
     user_data: *mut c_void,
 ) -> c_int {
-    if !netif.is_null() && !user_data.is_null() {
-        unsafe {
-            let ids = &mut *(user_data as *mut Vec<c_int>);
-            ids.push((*netif).id);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !netif.is_null() && !user_data.is_null() {
+            unsafe {
+                let ids = &mut *(user_data as *mut Vec<c_int>);
+                ids.push((*netif).id);
+            }
         }
-    }
-    0
+        0
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(feature = "openbcm")]
-static LINKSCAN_PORTS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
+const LINKSCAN_EVENT_QUEUE_CAP: usize = 1024;
+#[cfg(feature = "openbcm")]
+static LINKSCAN_EVENTS: Mutex<std::collections::VecDeque<(LogicalPort, bool)>> =
+    Mutex::new(std::collections::VecDeque::new());
 
 #[cfg(feature = "openbcm")]
 unsafe extern "C" fn linkscan_trampoline(
@@ -300,22 +403,51 @@ unsafe extern "C" fn linkscan_trampoline(
     port: ffi::bcm_port_t,
     info: *mut ffi::bcm_port_info_t,
 ) {
-    if info.is_null() {
-        return;
-    }
-    let link_up = unsafe { (*info).linkstatus != 0 };
-    if let Ok(guard) = LINKSCAN_PORTS.lock() {
-        if let Some(ref map) = *guard {
-            if let Some(ifname) = map.get(&port) {
-                let _ = crate::platform::write_knet_link_state(ifname, link_up);
-            }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if info.is_null() {
+            return;
         }
+        let Ok(lp) = LogicalPort::try_new(port as i32) else {
+            return;
+        };
+        let link_up = unsafe { (*info).linkstatus != 0 };
+        if let Ok(mut q) = LINKSCAN_EVENTS.lock() {
+            if q.len() >= LINKSCAN_EVENT_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back((lp, link_up));
+        }
+    }));
+}
+
+fn create_diag_tmp_file_0600(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    Ok(())
+}
+
+fn read_bounded_diag_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        let mut s = String::from_utf8_lossy(&buf).into_owned();
+        s.push_str(DIAG_TRUNCATED_SUFFIX);
+        Ok(s)
+    } else {
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 }
 
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "openbcm")]
-use std::collections::HashMap;
 #[cfg(feature = "openbcm")]
 use std::ffi::CString;
 use std::fmt;
@@ -607,6 +739,9 @@ pub trait DataplaneBackend {
     fn knet_vlan_xlate_set(&mut self, ifname: &str, mapping: KnetVlanMapping) -> Result<(), SdkError>;
     fn knet_vlan_xlate_del(&mut self, ifname: &str, internal_vid: u16) -> Result<(), SdkError>;
     fn l2_station_add(&mut self, spec: &L2StationSpec) -> Result<i32, SdkError>;
+    fn l2_station_delete(&mut self, _unit: i32, _station_id: i32) -> Result<(), SdkError> {
+        Ok(())
+    }
     fn l2_cache_router_mac_add(&mut self, unit: i32, mac: UnicastMac) -> Result<i32, SdkError>;
     fn l2_cache_delete(&mut self, unit: i32, index: i32) -> Result<(), SdkError>;
     fn l2_addr_port_get(
@@ -632,7 +767,9 @@ pub trait DataplaneBackend {
     fn l3_ingress_create(&mut self, spec: &L3IngressSpec) -> Result<RifId, SdkError>;
     fn l3_ingress_destroy(&mut self, unit: i32, rif_id: RifId) -> Result<(), SdkError>;
     fn l3_egress_create(&mut self, unit: i32, spec: &CreatableEgress) -> Result<i32, SdkError>;
+    fn l3_egress_destroy(&mut self, unit: i32, id: DynamicEgressId) -> Result<(), SdkError>;
     fn l3_egress_ecmp_create(&mut self, spec: &L3EcmpSpec) -> Result<EcmpGroupId, SdkError>;
+    fn l3_egress_ecmp_destroy(&mut self, unit: i32, id: EcmpGroupId) -> Result<(), SdkError>;
     fn l3_route_add(&mut self, spec: &L3RouteSpec) -> Result<(), SdkError>;
     fn l3_route_delete(&mut self, unit: i32, route: DeletableRoute) -> Result<(), SdkError>;
     fn l3_host_add(&mut self, spec: &L3HostSpec) -> Result<(), SdkError>;
@@ -649,6 +786,25 @@ pub trait DataplaneBackend {
     fn field_entry_create_and_install(&mut self, spec: &FieldEntrySpec) -> Result<i32, SdkError>;
     fn field_entry_destroy(&mut self, unit: i32, eid: i32) -> Result<(), SdkError>;
     fn field_entry_stat_get(&mut self, unit: i32, eid: i32) -> Result<(u64, u64), SdkError>;
+    fn field_entry_policer_stat_get(&mut self, unit: i32, eid: i32) -> Result<(u64, u64, u64, u64), SdkError>;
+    fn cpu_cosq_stat_get(&mut self, unit: i32, cosq: i32) -> Result<(u64, u64), SdkError>;
+    fn mirror_init(&mut self, unit: i32) -> Result<(), SdkError>;
+    fn mirror_session_create(
+        &mut self,
+        unit: i32,
+        src: LogicalPort,
+        dst: PortOrCpu,
+        rx: bool,
+        tx: bool,
+    ) -> Result<i32, SdkError>;
+    fn mirror_session_destroy(
+        &mut self,
+        unit: i32,
+        src: LogicalPort,
+        dest_id: i32,
+        rx: bool,
+        tx: bool,
+    ) -> Result<(), SdkError>;
     fn port_enable_set(&mut self, unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError>;
     fn stat_get(&mut self, unit: i32, port: LogicalPort, stat_id: u32) -> Result<u64, SdkError>;
     fn stat_custom_set(&mut self, unit: i32, port: i32, stat_id: u32, flags: u32) -> Result<bool, SdkError>;
@@ -657,7 +813,19 @@ pub trait DataplaneBackend {
     fn port_speed_mbps(&mut self, unit: i32, port: LogicalPort) -> Result<u32, SdkError>;
     fn port_link_up(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError>;
     fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError>;
-    fn sync_linkscan_ports(&mut self, unit: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError>;
+    fn drain_linkscan_events(&mut self) -> Vec<(LogicalPort, bool)> {
+        Vec::new()
+    }
+    fn port_link_status_apply(
+        &mut self,
+        _unit: i32,
+        _port: LogicalPort,
+        _ifname: &str,
+        _link_up: bool,
+    ) -> Result<(), SdkError> {
+        Ok(())
+    }
+    fn sync_linkscan_ports(&mut self, unit: i32, port_map: &[(LogicalPort, String)]) -> Result<Vec<LogicalPort>, SdkError>;
     fn stat_sync(&mut self) -> Result<(), SdkError>;
     fn set_port_sflow(&mut self, port: LogicalPort, ingress_rate: i32) -> Result<(), SdkError>;
 }
@@ -714,9 +882,13 @@ pub fn update_port_link_cache(
 
 #[cfg(feature = "openbcm")]
 pub struct BcmBackend {
+    unit: i32,
     tc_sock: Option<crate::netlink::NetlinkSocket>,
+    active_ports: BTreeSet<LogicalPort>,
     link_cache: BTreeMap<LogicalPort, CachedPortLink>,
     field_ranges: BTreeMap<(bool, u16, u16), ffi::bcm_field_range_t>,
+    field_range_refs: BTreeMap<(bool, u16, u16), usize>,
+    field_entry_ranges: BTreeMap<i32, Vec<(bool, u16, u16)>>,
     field_entries_meta: BTreeMap<i32, (c_int, Option<ffi::bcm_policer_t>)>,
 }
 
@@ -731,11 +903,101 @@ impl Default for BcmBackend {
 impl BcmBackend {
     pub fn new() -> Self {
         Self {
+            unit: 0,
             tc_sock: None,
+            active_ports: BTreeSet::new(),
             link_cache: BTreeMap::new(),
             field_ranges: BTreeMap::new(),
+            field_range_refs: BTreeMap::new(),
+            field_entry_ranges: BTreeMap::new(),
             field_entries_meta: BTreeMap::new(),
         }
+    }
+
+    fn purge_stale_knet(unit: i32, fail_on_busy: bool) -> Result<(), SdkError> {
+        unsafe {
+            let mut stale_filters: Vec<c_int> = Vec::new();
+            let ftrav_rv = bcm_knet_filter_traverse(
+                unit,
+                Some(collect_knet_filter_id),
+                &mut stale_filters as *mut Vec<c_int> as *mut c_void,
+            );
+            if ftrav_rv == 0 && !stale_filters.is_empty() {
+                let mut fpurged = 0usize;
+                for &fid in &stale_filters {
+                    let drv = bcm_knet_filter_destroy(unit, fid);
+                    if drv == 0 {
+                        fpurged += 1;
+                    } else if drv == BCM_E_BUSY {
+                        eprintln!(
+                            "WARN: bcm_knet_filter_destroy(unit={}, id={}) returned BCM_E_BUSY",
+                            unit, fid
+                        );
+                        if fail_on_busy {
+                            return Err(SdkError::new(
+                                "bcm_knet_filter_destroy",
+                                drv,
+                                format!("unit={} id={} busy", unit, fid),
+                            ));
+                        }
+                    } else {
+                        eprintln!(
+                            "WARN: bcm_knet_filter_destroy(unit={}, id={}) returned {}",
+                            unit, fid, drv
+                        );
+                    }
+                }
+                if fpurged > 0 {
+                    eprintln!("INFO: purged {} stale KNET filter(s) on unit {}", fpurged, unit);
+                }
+            }
+            let mut stale_netifs: Vec<c_int> = Vec::new();
+            let trav_rv = bcm_knet_netif_traverse(
+                unit,
+                Some(collect_knet_netif_id),
+                &mut stale_netifs as *mut Vec<c_int> as *mut c_void,
+            );
+            if trav_rv != 0 {
+                if fail_on_busy {
+                    eprintln!(
+                        "WARN: bcm_knet_netif_traverse(unit={}) returned {}",
+                        unit, trav_rv
+                    );
+                }
+            } else if !stale_netifs.is_empty() {
+                let mut purged = 0usize;
+                for &nid in &stale_netifs {
+                    let drv = bcm_knet_netif_destroy(unit, nid);
+                    if drv == 0 {
+                        purged += 1;
+                    } else if drv == BCM_E_BUSY {
+                        eprintln!(
+                            "WARN: bcm_knet_netif_destroy(unit={}, id={}) returned BCM_E_BUSY",
+                            unit, nid
+                        );
+                        if fail_on_busy {
+                            return Err(SdkError::new(
+                                "bcm_knet_netif_destroy",
+                                drv,
+                                format!("unit={} id={} busy", unit, nid),
+                            ));
+                        }
+                    } else {
+                        eprintln!(
+                            "WARN: bcm_knet_netif_destroy(unit={}, id={}) returned {}",
+                            unit, nid, drv
+                        );
+                    }
+                }
+                if purged > 0 {
+                    eprintln!(
+                        "INFO: purged {} stale KNET netif(s) on unit {} ({:?})",
+                        purged, unit, stale_netifs
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn ensure_field_range(
@@ -745,7 +1007,9 @@ impl BcmBackend {
         min: u16,
         max: u16,
     ) -> Result<ffi::bcm_field_range_t, SdkError> {
-        if let Some(&rid) = self.field_ranges.get(&(is_src, min, max)) {
+        let key = (is_src, min, max);
+        if let Some(&rid) = self.field_ranges.get(&key) {
+            *self.field_range_refs.entry(key).or_insert(0) += 1;
             return Ok(rid);
         }
         let flags = if is_src {
@@ -762,8 +1026,29 @@ impl BcmBackend {
                 format!("src={} {}..={}", is_src, min, max),
             ));
         }
-        self.field_ranges.insert((is_src, min, max), rid);
+        self.field_ranges.insert(key, rid);
+        self.field_range_refs.insert(key, 1);
         Ok(rid)
+    }
+
+    fn release_field_ranges(&mut self, unit: i32, ranges: &[(bool, u16, u16)]) {
+        for &key in ranges {
+            if let Some(cnt) = self.field_range_refs.get_mut(&key) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.field_range_refs.remove(&key);
+                    if let Some(rid) = self.field_ranges.remove(&key) {
+                        let rv = unsafe { ffi::bcm_field_range_destroy(unit, rid) };
+                        if rv < 0 && rv != BCM_E_NOT_FOUND {
+                            eprintln!(
+                                "WARN: bcm_field_range_destroy(unit={}, rid={}) returned {}",
+                                unit, rid, rv
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn tc_socket_mut(&mut self) -> Result<&mut crate::netlink::NetlinkSocket, String> {
@@ -806,6 +1091,7 @@ impl BcmBackend {
             ("bcm_port_flood_block_set", ffi::bcm_port_flood_block_set as *const () as usize),
             ("bcm_port_link_status_get", ffi::bcm_port_link_status_get as *const () as usize),
             ("bcm_l2_station_add", ffi::bcm_l2_station_add as *const () as usize),
+            ("bcm_l2_station_delete", bcm_l2_station_delete as *const () as usize),
             ("bcm_l2_cache_addr_t_init", ffi::bcm_l2_cache_addr_t_init as *const () as usize),
             ("bcm_l2_cache_set", ffi::bcm_l2_cache_set as *const () as usize),
             ("bcm_l2_cache_delete", ffi::bcm_l2_cache_delete as *const () as usize),
@@ -816,7 +1102,9 @@ impl BcmBackend {
             ("bcm_l3_intf_create", ffi::bcm_l3_intf_create as *const () as usize),
             ("bcm_l3_ingress_create", ffi::bcm_l3_ingress_create as *const () as usize),
             ("bcm_l3_egress_create", ffi::bcm_l3_egress_create as *const () as usize),
+            ("bcm_l3_egress_destroy", ffi::bcm_l3_egress_destroy as *const () as usize),
             ("bcm_l3_egress_ecmp_create", ffi::bcm_l3_egress_ecmp_create as *const () as usize),
+            ("bcm_l3_egress_ecmp_destroy", ffi::bcm_l3_egress_ecmp_destroy as *const () as usize),
             ("bcm_l3_route_add", ffi::bcm_l3_route_add as *const () as usize),
             ("bcm_l3_route_delete", ffi::bcm_l3_route_delete as *const () as usize),
             ("bcm_l3_host_add", ffi::bcm_l3_host_add as *const () as usize),
@@ -828,6 +1116,7 @@ impl BcmBackend {
             ("bcm_knet_filter_traverse", bcm_knet_filter_traverse as *const () as usize),
             ("bcm_knet_filter_destroy", bcm_knet_filter_destroy as *const () as usize),
             ("bcm_rx_register", bcm_rx_register as *const () as usize),
+            ("bcm_rx_cosq_mapping_set", bcm_rx_cosq_mapping_set as *const () as usize),
             ("bcm_port_speed_get", bcm_port_speed_get as *const () as usize),
             ("bcm_field_group_config_create", ffi::bcm_field_group_config_create as *const () as usize),
             ("bcm_field_entry_create", ffi::bcm_field_entry_create as *const () as usize),
@@ -872,6 +1161,15 @@ impl BcmBackend {
             ("bcm_vlan_translate_egress_action_delete", ffi::bcm_vlan_translate_egress_action_delete as *const () as usize),
             ("bcm_l3_intf_delete", ffi::bcm_l3_intf_delete as *const () as usize),
             ("bcm_l3_ingress_destroy", ffi::bcm_l3_ingress_destroy as *const () as usize),
+            ("bcm_field_range_destroy", ffi::bcm_field_range_destroy as *const () as usize),
+            ("bcm_cosq_stat_get", ffi::bcm_cosq_stat_get as *const () as usize),
+            ("bcm_mirror_init", bcm_mirror_init as *const () as usize),
+            ("bcm_mirror_destination_t_init", ffi::bcm_mirror_destination_t_init as *const () as usize),
+            ("bcm_mirror_destination_create", ffi::bcm_mirror_destination_create as *const () as usize),
+            ("bcm_mirror_destination_destroy", bcm_mirror_destination_destroy as *const () as usize),
+            ("bcm_mirror_port_dest_add", bcm_mirror_port_dest_add as *const () as usize),
+            ("bcm_mirror_port_dest_delete", bcm_mirror_port_dest_delete as *const () as usize),
+            ("bcm_mirror_port_dest_delete_all", bcm_mirror_port_dest_delete_all as *const () as usize),
         ]
     }
 
@@ -880,6 +1178,24 @@ impl BcmBackend {
             let rv_ls = bcm_linkscan_enable_set(unit, 0);
             if rv_ls < 0 {
                 eprintln!("WARN: shutdown bcm_linkscan_enable_set(unit={}, 0) returned {}", unit, rv_ls);
+            }
+            let mut disabled_ports = 0usize;
+            for &port in &self.active_ports {
+                let rv_en = ffi::bcm_port_enable_set(unit, port.as_raw(), 0);
+                if rv_en < 0 {
+                    eprintln!(
+                        "WARN: shutdown bcm_port_enable_set(unit={}, port={}, 0) returned {}",
+                        unit, port, rv_en
+                    );
+                } else {
+                    disabled_ports += 1;
+                }
+            }
+            if disabled_ports > 0 {
+                eprintln!(
+                    "INFO: shutdown administratively disabled {} front-panel port(s) on unit {}",
+                    disabled_ports, unit
+                );
             }
             let rv_rx = ffi::bcm_rx_stop(unit, std::ptr::null_mut());
             if rv_rx < 0 {
@@ -980,8 +1296,10 @@ fn aset_add(aset: &mut ffi::bcm_field_aset_t, a: u32) {
 #[cfg(feature = "openbcm")]
 impl DataplaneBackend for BcmBackend {
     fn init_asic(&mut self, unit: i32, config_file: &str) -> Result<(), SdkError> {
+        self.unit = unit;
+        let _ = std::fs::create_dir_all("/run/lypy-switchd");
         let c_cfg = CString::new(config_file).map_err(|_| SdkError::new("sal_config_file_set", -4, "interior NUL"))?;
-        let c_tmp = CString::new("/tmp/config.bcm.tmp").unwrap();
+        let c_tmp = c"/run/lypy-switchd/.config.bcm.tmp";
         unsafe {
             let rv = ffi::sal_config_file_set(c_cfg.as_ptr(), c_tmp.as_ptr());
             if rv < 0 {
@@ -995,17 +1313,7 @@ impl DataplaneBackend for BcmBackend {
             if rv < 0 {
                 return Err(SdkError::new("sal_appl_init", rv, ""));
             }
-            let mut knet_vect = soc_knet_vectors_t {
-                kcom: kcom_chan_t {
-                    open: bcm_knet_kcom_open,
-                    close: bcm_knet_kcom_close,
-                    send: bcm_knet_kcom_msg_send,
-                    recv: bcm_knet_kcom_msg_recv,
-                },
-                irq_mask_set: bde_irq_mask_set,
-                hw_unit_get: bde_hw_unit_get,
-            };
-            let rv = soc_knet_config(&mut knet_vect);
+            let rv = soc_knet_config(&raw mut KNET_VECTORS);
             if rv < 0 {
                 return Err(SdkError::new("soc_knet_config", rv, ""));
             }
@@ -1032,6 +1340,9 @@ impl DataplaneBackend for BcmBackend {
             diag_init();
             cmdlist_init();
         }
+        // Purge any stale KNET filters/netifs left by a previous daemon crash BEFORE board.init_asic()
+        // so DMA/KNET rings are clean during ASIC init; warn-only here and verify post-init as well.
+        let _ = Self::purge_stale_knet(unit, false);
         struct BcmSdkInitOps<'a> {
             backend: &'a mut BcmBackend,
             config_file: &'a str,
@@ -1057,47 +1368,7 @@ impl DataplaneBackend for BcmBackend {
             config_file,
         };
         board.init_asic(unit, &mut init_ops)?;
-        unsafe {
-            let mut stale_filters: Vec<c_int> = Vec::new();
-            let ftrav_rv = bcm_knet_filter_traverse(
-                unit,
-                Some(collect_knet_filter_id),
-                &mut stale_filters as *mut Vec<c_int> as *mut c_void,
-            );
-            if ftrav_rv == 0 && !stale_filters.is_empty() {
-                let mut fpurged = 0usize;
-                for &fid in &stale_filters {
-                    if bcm_knet_filter_destroy(unit, fid) == 0 {
-                        fpurged += 1;
-                    }
-                }
-                if fpurged > 0 {
-                    eprintln!("INFO: purged {} stale KNET filter(s) on unit {}", fpurged, unit);
-                }
-            }
-            let mut stale_netifs: Vec<c_int> = Vec::new();
-            let trav_rv = bcm_knet_netif_traverse(
-                unit,
-                Some(collect_knet_netif_id),
-                &mut stale_netifs as *mut Vec<c_int> as *mut c_void,
-            );
-            if trav_rv != 0 {
-                eprintln!("WARN: bcm_knet_netif_traverse(unit={}) returned {}", unit, trav_rv);
-            } else if !stale_netifs.is_empty() {
-                let mut purged = 0usize;
-                for &nid in &stale_netifs {
-                    let drv = bcm_knet_netif_destroy(unit, nid);
-                    if drv != 0 {
-                        eprintln!("WARN: bcm_knet_netif_destroy(unit={}, id={}) returned {}", unit, nid, drv);
-                    } else {
-                        purged += 1;
-                    }
-                }
-                if purged > 0 {
-                    eprintln!("INFO: purged {} stale KNET netif(s) on unit {} ({:?})", purged, unit, stale_netifs);
-                }
-            }
-        }
+        Self::purge_stale_knet(unit, true)?;
         Ok(())
     }
 
@@ -1139,7 +1410,8 @@ impl DataplaneBackend for BcmBackend {
             std::fs::create_dir_all(parent)
                 .map_err(|e| SdkError::new("diag_tmp_mkdir", -1, e.to_string()))?;
         }
-        let _ = std::fs::remove_file(tmp_path);
+        create_diag_tmp_file_0600(tmp_path)
+            .map_err(|e| SdkError::new("diag_tmp_create", -1, e.to_string()))?;
 
         let prev_cons = unsafe { bslcons_enable(0) };
         let log_on_cmd = format!("log file={} append=no quiet=yes on", tmp_path.display());
@@ -1158,8 +1430,8 @@ impl DataplaneBackend for BcmBackend {
             let _ = bslcons_enable(prev_cons);
         }
 
-        let captured = match std::fs::read(tmp_path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        let captured = match read_bounded_diag_file(tmp_path, DIAG_CAPTURE_MAX_BYTES) {
+            Ok(text) => text,
             Err(e) => {
                 let _ = std::fs::remove_file(tmp_path);
                 cmd_res?;
@@ -1295,10 +1567,17 @@ impl DataplaneBackend for BcmBackend {
                 ));
             }
             ctrl.vrf = 0;
-            ctrl.ingress_if = 0;
+            ctrl.ingress_if = BCM_IF_INVALID;
+            ctrl.protocol_pkt.arp_reply_action &= !(ffi::BCM_VLAN_PROTO_PKT_TOCPU_ENABLE as c_int);
+            ctrl.protocol_pkt.arp_request_action &= !(ffi::BCM_VLAN_PROTO_PKT_TOCPU_ENABLE as c_int);
             let mask = ffi::BCM_VLAN_CONTROL_VLAN_VRF_MASK
-                | ffi::BCM_VLAN_CONTROL_VLAN_INGRESS_IF_MASK;
-            let rv = ffi::bcm_vlan_control_vlan_selective_set(unit, vid.as_u16(), mask, &mut ctrl);
+                | ffi::BCM_VLAN_CONTROL_VLAN_INGRESS_IF_MASK
+                | ffi::BCM_VLAN_CONTROL_VLAN_PROTOCOL_PKT_MASK;
+            let mut rv = ffi::bcm_vlan_control_vlan_selective_set(unit, vid.as_u16(), mask, &mut ctrl);
+            if rv == BCM_E_PARAM {
+                ctrl.ingress_if = 0;
+                rv = ffi::bcm_vlan_control_vlan_selective_set(unit, vid.as_u16(), mask, &mut ctrl);
+            }
             if rv < 0 && rv != BCM_E_NOT_FOUND {
                 return Err(SdkError::new(
                     "bcm_vlan_control_vlan_selective_set",
@@ -1330,12 +1609,13 @@ impl DataplaneBackend for BcmBackend {
         Ok(())
     }
     fn port_frame_max_set(&mut self, unit: i32, port: LogicalPort, size: i32) -> Result<(), SdkError> {
-        let rv = unsafe { bcm_port_frame_max_set(unit, port.as_raw(), size) };
+        let clamped = size.clamp(0, HW_FRAME_MAX_BYTES);
+        let rv = unsafe { bcm_port_frame_max_set(unit, port.as_raw(), clamped) };
         if rv < 0 {
             return Err(SdkError::new(
                 "bcm_port_frame_max_set",
                 rv,
-                format!("port={} size={}", port, size),
+                format!("port={} size={}", port, clamped),
             ));
         }
         Ok(())
@@ -1526,20 +1806,38 @@ impl DataplaneBackend for BcmBackend {
     }
 
     fn knet_vlan_xlate_set(&mut self, ifname: &str, mapping: KnetVlanMapping) -> Result<(), SdkError> {
-        let res = self.tc_socket_mut().and_then(|sock| {
-            sock.install_tc_vlan_xlate_on(ifname, mapping.internal_vid(), mapping.external_vid())
-        });
-        if let Err(e) = res {
-            self.tc_sock = None;
-            eprintln!(
-                "WARN: tc vlan_xlate ({} {}->{}): {}",
+        let mut last_err = String::new();
+        for attempt in 0..4 {
+            let res = self.tc_socket_mut().and_then(|sock| {
+                sock.install_tc_vlan_xlate_on(ifname, mapping.internal_vid(), mapping.external_vid())
+            });
+            match res {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.tc_sock = None;
+                    let transient = e.contains("if_nametoindex")
+                        || e.contains("ENODEV")
+                        || e.contains("No such device");
+                    last_err = e;
+                    if transient && attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(SdkError::new(
+            "knet_vlan_xlate_set",
+            BCM_E_INTERNAL_CODE,
+            format!(
+                "ifname={} {}->{}: {}",
                 ifname,
                 mapping.internal_vid(),
                 mapping.external_vid(),
-                e
-            );
-        }
-        Ok(())
+                last_err
+            ),
+        ))
     }
 
     fn knet_vlan_xlate_del(&mut self, ifname: &str, internal_vid: u16) -> Result<(), SdkError> {
@@ -1578,6 +1876,18 @@ impl DataplaneBackend for BcmBackend {
         }
     }
 
+    fn l2_station_delete(&mut self, unit: i32, station_id: i32) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_l2_station_delete(unit, station_id) };
+        if rv < 0 && rv != BCM_E_NOT_FOUND {
+            return Err(SdkError::new(
+                "bcm_l2_station_delete",
+                rv,
+                format!("station_id={}", station_id),
+            ));
+        }
+        Ok(())
+    }
+
     fn l2_cache_router_mac_add(&mut self, unit: i32, mac: UnicastMac) -> Result<i32, SdkError> {
         unsafe {
             let mut addr = MaybeUninit::<ffi::bcm_l2_cache_addr_t>::zeroed();
@@ -1592,8 +1902,15 @@ impl DataplaneBackend for BcmBackend {
             addr.dest_port = 0;
             let mut index_used: c_int = -1;
             let rv = ffi::bcm_l2_cache_set(unit, -1, &mut addr, &mut index_used);
-            if rv < 0 && rv != BCM_E_EXISTS {
+            if rv < 0 {
                 return Err(SdkError::new("bcm_l2_cache_set", rv, format!("mac={}", mac)));
+            }
+            if index_used < 0 {
+                return Err(SdkError::new(
+                    "bcm_l2_cache_set",
+                    BCM_E_INTERNAL_CODE,
+                    format!("invalid index_used={} for mac={}", index_used, mac),
+                ));
             }
             Ok(index_used)
         }
@@ -1668,7 +1985,7 @@ impl DataplaneBackend for BcmBackend {
             ing_act.ot_outer = ffi::bcm_vlan_action_e_bcmVlanActionReplace;
             ing_act.dt_outer = ffi::bcm_vlan_action_e_bcmVlanActionReplace;
             ing_act.new_outer_vlan = spec.internal_vid.as_u16();
-            let rv = ffi::bcm_vlan_translate_action_add(
+            let ing_rv = ffi::bcm_vlan_translate_action_add(
                 spec.unit,
                 gport,
                 ffi::bcm_vlan_translate_key_e_bcmVlanTranslateKeyPortOuter,
@@ -1676,13 +1993,14 @@ impl DataplaneBackend for BcmBackend {
                 0,
                 &mut ing_act,
             );
-            if rv < 0 && rv != BCM_E_EXISTS {
+            if ing_rv < 0 && ing_rv != BCM_E_EXISTS {
                 return Err(SdkError::new(
                     "bcm_vlan_translate_action_add",
-                    rv,
+                    ing_rv,
                     format!("port={} {}->{}", spec.logical_port, spec.outer_vid.as_u16(), spec.internal_vid.as_u16()),
                 ));
             }
+            let created_ing = ing_rv >= 0;
             let mut egr_act = MaybeUninit::<ffi::bcm_vlan_action_set_t>::zeroed();
             ffi::bcm_vlan_action_set_t_init(egr_act.as_mut_ptr());
             let mut egr_act = egr_act.assume_init();
@@ -1697,6 +2015,15 @@ impl DataplaneBackend for BcmBackend {
                 &mut egr_act,
             );
             if rv < 0 && rv != BCM_E_EXISTS {
+                if created_ing {
+                    let _ = ffi::bcm_vlan_translate_action_delete(
+                        spec.unit,
+                        gport,
+                        ffi::bcm_vlan_translate_key_e_bcmVlanTranslateKeyPortOuter,
+                        spec.outer_vid.as_u16(),
+                        0,
+                    );
+                }
                 return Err(SdkError::new(
                     "bcm_vlan_translate_egress_action_add",
                     rv,
@@ -1771,7 +2098,7 @@ impl DataplaneBackend for BcmBackend {
             intf.l3a_vid = spec.vid.as_u16();
             intf.l3a_vrf = spec.vrf.as_raw();
             intf.l3a_mac_addr = spec.mac.as_bytes();
-            intf.l3a_mtu = spec.mtu;
+            intf.l3a_mtu = spec.mtu.clamp(0, HW_FRAME_MAX_BYTES);
             let rv = ffi::bcm_l3_intf_create(spec.unit, &mut intf);
             if rv < 0 && rv != BCM_E_EXISTS {
                 return Err(SdkError::new(
@@ -1897,11 +2224,58 @@ impl DataplaneBackend for BcmBackend {
                     paths.len() as c_int,
                     paths.as_mut_ptr(),
                 );
+                if rv == BCM_E_PARAM {
+                    // ECMP group growth exceeds existing max_paths; destroy and recreate cleanly.
+                    let mut del_ecmp = MaybeUninit::<ffi::bcm_l3_egress_ecmp_t>::zeroed();
+                    ffi::bcm_l3_egress_ecmp_t_init(del_ecmp.as_mut_ptr());
+                    let mut del_ecmp = del_ecmp.assume_init();
+                    del_ecmp.ecmp_intf = spec.ecmp_id.as_raw();
+                    let _ = ffi::bcm_l3_egress_ecmp_destroy(spec.unit, &mut del_ecmp);
+                    ecmp.flags &= !ffi::BCM_L3_REPLACE;
+                    rv = ffi::bcm_l3_egress_ecmp_create(
+                        spec.unit,
+                        &mut ecmp,
+                        paths.len() as c_int,
+                        paths.as_mut_ptr(),
+                    );
+                }
             }
             if rv < 0 {
                 return Err(SdkError::new("bcm_l3_egress_ecmp_create", rv, format!("id={}", spec.ecmp_id.as_raw())));
             }
             EcmpGroupId::try_new(ecmp.ecmp_intf).map_err(|e| SdkError::new("bcm_l3_egress_ecmp_create", -4, e))
+        }
+    }
+
+    fn l3_egress_destroy(&mut self, unit: i32, id: DynamicEgressId) -> Result<(), SdkError> {
+        unsafe {
+            let rv = ffi::bcm_l3_egress_destroy(unit, id.as_raw());
+            if rv < 0 && rv != BCM_E_NOT_FOUND {
+                return Err(SdkError::new(
+                    "bcm_l3_egress_destroy",
+                    rv,
+                    format!("id={}", id.as_raw()),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn l3_egress_ecmp_destroy(&mut self, unit: i32, id: EcmpGroupId) -> Result<(), SdkError> {
+        unsafe {
+            let mut ecmp = MaybeUninit::<ffi::bcm_l3_egress_ecmp_t>::zeroed();
+            ffi::bcm_l3_egress_ecmp_t_init(ecmp.as_mut_ptr());
+            let mut ecmp = ecmp.assume_init();
+            ecmp.ecmp_intf = id.as_raw();
+            let rv = ffi::bcm_l3_egress_ecmp_destroy(unit, &mut ecmp);
+            if rv < 0 && rv != BCM_E_NOT_FOUND {
+                return Err(SdkError::new(
+                    "bcm_l3_egress_ecmp_destroy",
+                    rv,
+                    format!("id={}", id.as_raw()),
+                ));
+            }
+            Ok(())
         }
     }
 
@@ -2075,6 +2449,7 @@ impl DataplaneBackend for BcmBackend {
             if rv < 0 {
                 return Err(SdkError::new("bcm_knet_netif_create", rv, &spec.name));
             }
+            self.active_ports.insert(spec.port);
             Ok(netif.id)
         }
     }
@@ -2105,6 +2480,33 @@ impl DataplaneBackend for BcmBackend {
 
     fn knet_sflow_filter_create(&mut self, unit: i32, priority: i32) -> Result<i32, SdkError> {
         unsafe {
+            // Map bcmRxReasonSampleSource off CPU CoS 0 onto dedicated CPU CoS queue 8.
+            let word = RX_REASON_SAMPLE_SOURCE / 32;
+            let bit = RX_REASON_SAMPLE_SOURCE % 32;
+            let mut reasons = MaybeUninit::<ffi::bcm_rx_reasons_t>::zeroed().assume_init();
+            let mut reasons_mask = MaybeUninit::<ffi::bcm_rx_reasons_t>::zeroed().assume_init();
+            if word < reasons.pbits.len() {
+                reasons.pbits[word] |= 1u32 << bit;
+                reasons_mask.pbits[word] |= 1u32 << bit;
+            }
+            let cos_rv = bcm_rx_cosq_mapping_set(
+                unit,
+                0,
+                reasons,
+                reasons_mask,
+                0,
+                0,
+                0,
+                0,
+                SFLOW_RX_COSQ,
+            );
+            if cos_rv < 0 && cos_rv != BCM_E_UNAVAIL {
+                eprintln!(
+                    "WARN: bcm_rx_cosq_mapping_set(unit={}, sample_source->cosq={}) returned {}",
+                    unit, SFLOW_RX_COSQ, cos_rv
+                );
+            }
+
             let mut filter = MaybeUninit::<ffi::bcm_knet_filter_t>::zeroed();
             ffi::bcm_knet_filter_t_init(filter.as_mut_ptr());
             let mut filter = filter.assume_init();
@@ -2112,8 +2514,6 @@ impl DataplaneBackend for BcmBackend {
             filter.priority = priority;
             filter.dest_type = ffi::BCM_KNET_DEST_T_BCM_RX_API as c_int;
             filter.match_flags = ffi::BCM_KNET_FILTER_M_REASON;
-            let word = RX_REASON_SAMPLE_SOURCE / 32;
-            let bit = RX_REASON_SAMPLE_SOURCE % 32;
             if word < filter.m_reason.pbits.len() {
                 filter.m_reason.pbits[word] |= 1u32 << bit;
             }
@@ -2141,11 +2541,10 @@ impl DataplaneBackend for BcmBackend {
                 .map_err(|_| SdkError::new("register_sflow_rx", -1, "mutex poisoned"))?;
             *guard = Some(sender);
         }
-        let cname = CString::new("lypy-sflow").unwrap();
         let rv = unsafe {
             bcm_rx_register(
                 unit,
-                cname.as_ptr(),
+                c"lypy-sflow".as_ptr(),
                 Some(sflow_rx_trampoline),
                 100,
                 std::ptr::null_mut(),
@@ -2174,10 +2573,8 @@ impl DataplaneBackend for BcmBackend {
                 FieldGroupId::Ipv4Sec => {
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyStageIngress);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyInPort);
-                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyForwardingVlanId);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyOuterVlanId);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyIpType);
-                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyDstPort);
-                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyDstTrunk);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifySrcIp);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyDstIp);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyIpProtocol);
@@ -2189,10 +2586,8 @@ impl DataplaneBackend for BcmBackend {
                 FieldGroupId::Ipv6Sec => {
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyStageIngress);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyInPort);
-                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyForwardingVlanId);
+                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyOuterVlanId);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyIpType);
-                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyDstPort);
-                    qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyDstTrunk);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifySrcIp6);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyDstIp6);
                     qset_add(&mut cfg.qset, ffi::bcm_field_qualify_e_bcmFieldQualifyIpProtocol);
@@ -2267,28 +2662,55 @@ impl DataplaneBackend for BcmBackend {
     }
 
     fn field_entry_create_and_install(&mut self, spec: &FieldEntrySpec) -> Result<i32, SdkError> {
-        let gid = spec.rule.group_id();
+        let mut used_ranges: Vec<(bool, u16, u16)> = Vec::new();
         let mut pre_ranges: (Option<ffi::bcm_field_range_t>, Option<ffi::bcm_field_range_t>) = (None, None);
         match &spec.rule {
             FieldRule::Ipv4Sec { l4_src_port, l4_dst_port, .. }
             | FieldRule::Ipv6Sec { l4_src_port, l4_dst_port, .. }
             | FieldRule::ControlPlane { l4_src_port, l4_dst_port, .. } => {
                 if let Some(L4PortMatch::Range { min, max }) = l4_src_port {
-                    pre_ranges.0 = Some(self.ensure_field_range(spec.unit, true, *min, *max)?);
+                    match self.ensure_field_range(spec.unit, true, *min, *max) {
+                        Ok(rid) => {
+                            pre_ranges.0 = Some(rid);
+                            used_ranges.push((true, *min, *max));
+                        }
+                        Err(e) => {
+                            self.release_field_ranges(spec.unit, &used_ranges);
+                            return Err(e);
+                        }
+                    }
                 }
                 if let Some(L4PortMatch::Range { min, max }) = l4_dst_port {
-                    pre_ranges.1 = Some(self.ensure_field_range(spec.unit, false, *min, *max)?);
+                    match self.ensure_field_range(spec.unit, false, *min, *max) {
+                        Ok(rid) => {
+                            pre_ranges.1 = Some(rid);
+                            used_ranges.push((false, *min, *max));
+                        }
+                        Err(e) => {
+                            self.release_field_ranges(spec.unit, &used_ranges);
+                            return Err(e);
+                        }
+                    }
                 }
             }
             FieldRule::L2Ebtables { .. } | FieldRule::EgressCpuCopp { .. } => {}
         }
 
-        unsafe {
+        let gid = spec.rule.group_id();
+        let mut created_eid: Option<ffi::bcm_field_entry_t> = None;
+        let mut created_policer: Option<ffi::bcm_policer_t> = None;
+        let mut policer_attached = false;
+        let mut created_stat: Option<c_int> = None;
+        let mut stat_attached = false;
+
+        let res: Result<i32, SdkError> = (|| {
+            unsafe {
             let mut eid: ffi::bcm_field_entry_t = spec.entry_id;
             let rv = ffi::bcm_field_entry_create(spec.unit, gid.as_raw(), &mut eid);
             if rv < 0 {
                 return Err(SdkError::new("bcm_field_entry_create", rv, format!("gid={}", gid.as_raw())));
             }
+            created_eid = Some(eid);
             let rv = ffi::bcm_field_entry_prio_set(spec.unit, eid, spec.priority);
             if rv < 0 {
                 return Err(SdkError::new("bcm_field_entry_prio_set", rv, format!("eid={}", eid)));
@@ -2371,7 +2793,11 @@ impl DataplaneBackend for BcmBackend {
                 } => {
                     qualify_ip_type(FieldIpType::Ipv4Any)?;
                     if *cpu_dest_only {
-                        qualify_cpu_dst_port()?;
+                        return Err(SdkError::new(
+                            "bcm_field_qualify_DstPort",
+                            BCM_E_PARAM,
+                            "cpu_dest_only not in Ipv4Sec QSET",
+                        ));
                     }
                     if let Some(p) = in_port {
                         let rv = ffi::bcm_field_qualify_InPort(spec.unit, eid, p.as_raw(), -1);
@@ -2380,9 +2806,9 @@ impl DataplaneBackend for BcmBackend {
                         }
                     }
                     if let Some(vid) = forwarding_vlan {
-                        let rv = ffi::bcm_field_qualify_ForwardingVlanId(spec.unit, eid, *vid, 0xfff);
+                        let rv = ffi::bcm_field_qualify_OuterVlanId(spec.unit, eid, *vid, 0xfff);
                         if rv < 0 {
-                            return Err(SdkError::new("bcm_field_qualify_ForwardingVlanId", rv, format!("vid={}", vid)));
+                            return Err(SdkError::new("bcm_field_qualify_OuterVlanId", rv, format!("vid={}", vid)));
                         }
                     }
                     if let Some((ip, mask)) = src_ip {
@@ -2425,7 +2851,11 @@ impl DataplaneBackend for BcmBackend {
                 } => {
                     qualify_ip_type(FieldIpType::Ipv6)?;
                     if *cpu_dest_only {
-                        qualify_cpu_dst_port()?;
+                        return Err(SdkError::new(
+                            "bcm_field_qualify_DstPort",
+                            BCM_E_PARAM,
+                            "cpu_dest_only not in Ipv6Sec QSET",
+                        ));
                     }
                     if let Some(p) = in_port {
                         let rv = ffi::bcm_field_qualify_InPort(spec.unit, eid, p.as_raw(), -1);
@@ -2434,9 +2864,9 @@ impl DataplaneBackend for BcmBackend {
                         }
                     }
                     if let Some(vid) = forwarding_vlan {
-                        let rv = ffi::bcm_field_qualify_ForwardingVlanId(spec.unit, eid, *vid, 0xfff);
+                        let rv = ffi::bcm_field_qualify_OuterVlanId(spec.unit, eid, *vid, 0xfff);
                         if rv < 0 {
-                            return Err(SdkError::new("bcm_field_qualify_ForwardingVlanId", rv, format!("vid={}", vid)));
+                            return Err(SdkError::new("bcm_field_qualify_OuterVlanId", rv, format!("vid={}", vid)));
                         }
                     }
                     if let Some((ip, mask)) = src_ip6 {
@@ -2582,7 +3012,6 @@ impl DataplaneBackend for BcmBackend {
                 }
             }
 
-            let mut attached_policer_id: Option<ffi::bcm_policer_t> = None;
             let is_egress = gid == FieldGroupId::EgressCpuCopp;
             let mut is_policed = false;
             match spec.rule.action() {
@@ -2600,6 +3029,16 @@ impl DataplaneBackend for BcmBackend {
                     );
                     if rv < 0 {
                         return Err(SdkError::new("bcm_field_action_add", rv, "SwitchToCpuCancel"));
+                    }
+                    let rv = ffi::bcm_field_action_add(
+                        spec.unit,
+                        eid,
+                        ffi::bcm_field_action_e_bcmFieldActionCopyToCpuCancel,
+                        0,
+                        0,
+                    );
+                    if rv < 0 {
+                        return Err(SdkError::new("bcm_field_action_add", rv, "CopyToCpuCancel"));
                     }
                 }
                 FieldActionKind::CopyToCpu => {
@@ -2647,16 +3086,16 @@ impl DataplaneBackend for BcmBackend {
                             format!("rate={} burst={}", policer.rate_pps(), policer.burst_pps()),
                         ));
                     }
+                    created_policer = Some(policer_id);
                     let rv = ffi::bcm_field_entry_policer_attach(spec.unit, eid, 0, policer_id);
                     if rv < 0 {
-                        let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
                         return Err(SdkError::new(
                             "bcm_field_entry_policer_attach",
                             rv,
                             format!("eid={} policer={}", eid, policer_id),
                         ));
                     }
-                    attached_policer_id = Some(policer_id);
+                    policer_attached = true;
                     let rv = ffi::bcm_field_action_add(
                         spec.unit,
                         eid,
@@ -2665,7 +3104,6 @@ impl DataplaneBackend for BcmBackend {
                         0,
                     );
                     if rv < 0 {
-                        let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
                         return Err(SdkError::new("bcm_field_action_add", rv, "RpDrop"));
                     }
                     if !is_egress {
@@ -2677,8 +3115,17 @@ impl DataplaneBackend for BcmBackend {
                             0,
                         );
                         if rv < 0 {
-                            let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
                             return Err(SdkError::new("bcm_field_action_add", rv, "RpSwitchToCpuCancel"));
+                        }
+                        let rv = ffi::bcm_field_action_add(
+                            spec.unit,
+                            eid,
+                            ffi::bcm_field_action_e_bcmFieldActionRpCopyToCpuCancel,
+                            0,
+                            0,
+                        );
+                        if rv < 0 {
+                            return Err(SdkError::new("bcm_field_action_add", rv, "RpCopyToCpuCancel"));
                         }
                     }
                 }
@@ -2709,30 +3156,60 @@ impl DataplaneBackend for BcmBackend {
                 &mut stat_id,
             );
             if rv < 0 {
-                if let Some(policer_id) = attached_policer_id {
-                    let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
-                }
                 return Err(SdkError::new("bcm_field_stat_create", rv, format!("gid={}", gid.as_raw())));
             }
+            created_stat = Some(stat_id);
             let rv = ffi::bcm_field_entry_stat_attach(spec.unit, eid, stat_id);
             if rv < 0 {
-                let _ = ffi::bcm_field_stat_destroy(spec.unit, stat_id);
-                if let Some(policer_id) = attached_policer_id {
-                    let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
-                }
                 return Err(SdkError::new("bcm_field_entry_stat_attach", rv, format!("eid={} stat={}", eid, stat_id)));
             }
+            stat_attached = true;
 
             let rv = ffi::bcm_field_entry_install(spec.unit, eid);
             if rv < 0 {
-                let _ = ffi::bcm_field_stat_destroy(spec.unit, stat_id);
-                if let Some(policer_id) = attached_policer_id {
-                    let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
-                }
                 return Err(SdkError::new("bcm_field_entry_install", rv, format!("eid={}", eid)));
             }
-            self.field_entries_meta.insert(eid, (stat_id, attached_policer_id));
+            self.field_entries_meta.insert(eid, (stat_id, created_policer));
             Ok(eid)
+            }
+        })();
+        match res {
+            Ok(eid) => {
+                if !used_ranges.is_empty() {
+                    self.field_entry_ranges.insert(eid, used_ranges);
+                }
+                Ok(eid)
+            }
+            Err(e) => {
+                unsafe {
+                    if let Some(eid) = created_eid {
+                        if stat_attached
+                            && let Some(stat_id) = created_stat
+                        {
+                            let _ = ffi::bcm_field_entry_stat_detach(spec.unit, eid, stat_id);
+                        }
+                        if let Some(stat_id) = created_stat {
+                            let _ = ffi::bcm_field_stat_destroy(spec.unit, stat_id);
+                        }
+                        if policer_attached {
+                            let _ = ffi::bcm_field_entry_policer_detach(spec.unit, eid, 0);
+                        }
+                        if let Some(policer_id) = created_policer {
+                            let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
+                        }
+                        let _ = ffi::bcm_field_entry_destroy(spec.unit, eid);
+                    } else {
+                        if let Some(stat_id) = created_stat {
+                            let _ = ffi::bcm_field_stat_destroy(spec.unit, stat_id);
+                        }
+                        if let Some(policer_id) = created_policer {
+                            let _ = ffi::bcm_policer_destroy(spec.unit, policer_id);
+                        }
+                    }
+                }
+                self.release_field_ranges(spec.unit, &used_ranges);
+                Err(e)
+            }
         }
     }
 
@@ -2754,8 +3231,11 @@ impl DataplaneBackend for BcmBackend {
             if rv < 0 && rv != BCM_E_NOT_FOUND {
                 return Err(SdkError::new("bcm_field_entry_destroy", rv, format!("eid={}", eid)));
             }
-            Ok(())
         }
+        if let Some(ranges) = self.field_entry_ranges.remove(&eid) {
+            self.release_field_ranges(unit, &ranges);
+        }
+        Ok(())
     }
 
     fn field_entry_stat_get(&mut self, unit: i32, eid: i32) -> Result<(u64, u64), SdkError> {
@@ -2768,22 +3248,206 @@ impl DataplaneBackend for BcmBackend {
                 let mut np: u64 = 0;
                 let mut gb: u64 = 0;
                 let mut nb: u64 = 0;
-                let _ = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatGreenPackets, &mut gp);
-                let _ = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatNotGreenPackets, &mut np);
-                let _ = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatGreenBytes, &mut gb);
-                let _ = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatNotGreenBytes, &mut nb);
+                let rv_gp = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatGreenPackets, &mut gp);
+                if rv_gp < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_gp, format!("eid={} stat={} green_pkts", eid, stat_id)));
+                }
+                let rv_np = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatNotGreenPackets, &mut np);
+                if rv_np < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_np, format!("eid={} stat={} not_green_pkts", eid, stat_id)));
+                }
+                let rv_gb = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatGreenBytes, &mut gb);
+                if rv_gb < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_gb, format!("eid={} stat={} green_bytes", eid, stat_id)));
+                }
+                let rv_nb = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatNotGreenBytes, &mut nb);
+                if rv_nb < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_nb, format!("eid={} stat={} not_green_bytes", eid, stat_id)));
+                }
                 Ok((gp.saturating_add(np), gb.saturating_add(nb)))
             } else {
                 let mut pkts: u64 = 0;
                 let mut bytes: u64 = 0;
                 let rv_p = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatPackets, &mut pkts);
                 if rv_p < 0 {
-                    return Err(SdkError::new("bcm_field_stat_get", rv_p, format!("eid={} stat={}", eid, stat_id)));
+                    return Err(SdkError::new("bcm_field_stat_get", rv_p, format!("eid={} stat={} pkts", eid, stat_id)));
                 }
-                let _ = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatBytes, &mut bytes);
+                let rv_b = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatBytes, &mut bytes);
+                if rv_b < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_b, format!("eid={} stat={} bytes", eid, stat_id)));
+                }
                 Ok((pkts, bytes))
             }
         }
+    }
+
+    fn field_entry_policer_stat_get(&mut self, unit: i32, eid: i32) -> Result<(u64, u64, u64, u64), SdkError> {
+        let Some(&(stat_id, policer_opt)) = self.field_entries_meta.get(&eid) else {
+            return Ok((0, 0, 0, 0));
+        };
+        unsafe {
+            if policer_opt.is_some() {
+                let mut gp: u64 = 0;
+                let mut np: u64 = 0;
+                let mut gb: u64 = 0;
+                let mut nb: u64 = 0;
+                let rv_gp = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatGreenPackets, &mut gp);
+                if rv_gp < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_gp, format!("eid={} stat={} green_pkts", eid, stat_id)));
+                }
+                let rv_np = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatNotGreenPackets, &mut np);
+                if rv_np < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_np, format!("eid={} stat={} not_green_pkts", eid, stat_id)));
+                }
+                let rv_gb = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatGreenBytes, &mut gb);
+                if rv_gb < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_gb, format!("eid={} stat={} green_bytes", eid, stat_id)));
+                }
+                let rv_nb = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatNotGreenBytes, &mut nb);
+                if rv_nb < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_nb, format!("eid={} stat={} not_green_bytes", eid, stat_id)));
+                }
+                Ok((gp, np, gb, nb))
+            } else {
+                let mut pkts: u64 = 0;
+                let mut bytes: u64 = 0;
+                let rv_p = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatPackets, &mut pkts);
+                if rv_p < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_p, format!("eid={} stat={} pkts", eid, stat_id)));
+                }
+                let rv_b = ffi::bcm_field_stat_get(unit, stat_id, ffi::bcm_field_stat_e_bcmFieldStatBytes, &mut bytes);
+                if rv_b < 0 {
+                    return Err(SdkError::new("bcm_field_stat_get", rv_b, format!("eid={} stat={} bytes", eid, stat_id)));
+                }
+                Ok((pkts, 0, bytes, 0))
+            }
+        }
+    }
+
+    fn cpu_cosq_stat_get(&mut self, unit: i32, cosq: i32) -> Result<(u64, u64), SdkError> {
+        let mut out_pkts: u64 = 0;
+        let rv_out = unsafe {
+            ffi::bcm_cosq_stat_get(
+                unit,
+                CMIC_PORT,
+                cosq,
+                ffi::bcm_cosq_stat_e_bcmCosqStatOutPackets,
+                &mut out_pkts,
+            )
+        };
+        if rv_out == BCM_E_PARAM || rv_out == BCM_E_UNAVAIL {
+            return Ok((0, 0));
+        }
+        if rv_out < 0 {
+            return Err(SdkError::new("bcm_cosq_stat_get", rv_out, format!("cosq={} stat=out", cosq)));
+        }
+        let mut dropped_pkts: u64 = 0;
+        let rv_drop = unsafe {
+            ffi::bcm_cosq_stat_get(
+                unit,
+                CMIC_PORT,
+                cosq,
+                ffi::bcm_cosq_stat_e_bcmCosqStatDroppedPackets,
+                &mut dropped_pkts,
+            )
+        };
+        if rv_drop == BCM_E_PARAM || rv_drop == BCM_E_UNAVAIL {
+            return Ok((out_pkts, 0));
+        }
+        if rv_drop < 0 {
+            return Err(SdkError::new("bcm_cosq_stat_get", rv_drop, format!("cosq={} stat=drop", cosq)));
+        }
+        Ok((out_pkts, dropped_pkts))
+    }
+
+    fn mirror_init(&mut self, unit: i32) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_mirror_init(unit) };
+        if rv < 0 {
+            return Err(SdkError::new("bcm_mirror_init", rv, format!("unit={}", unit)));
+        }
+        Ok(())
+    }
+
+    fn mirror_session_create(
+        &mut self,
+        unit: i32,
+        src: LogicalPort,
+        dst: PortOrCpu,
+        rx: bool,
+        tx: bool,
+    ) -> Result<i32, SdkError> {
+        let mut flags: u32 = 0;
+        if rx {
+            flags |= BCM_MIRROR_PORT_INGRESS;
+        }
+        if tx {
+            flags |= BCM_MIRROR_PORT_EGRESS;
+        }
+        if flags == 0 {
+            return Err(SdkError::new("mirror_session_create", BCM_E_PARAM, "rx or tx must be true"));
+        }
+        unsafe {
+            let mut dst_gport: ffi::bcm_gport_t = 0;
+            let rv = ffi::bcm_port_gport_get(unit, dst.as_raw(), &mut dst_gport);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_port_gport_get", rv, format!("port={:?}", dst)));
+            }
+            let mut mdest = MaybeUninit::<ffi::bcm_mirror_destination_t>::zeroed();
+            ffi::bcm_mirror_destination_t_init(mdest.as_mut_ptr());
+            let mut mdest = mdest.assume_init();
+            mdest.gport = dst_gport;
+            let rv = ffi::bcm_mirror_destination_create(unit, &mut mdest);
+            if rv < 0 {
+                return Err(SdkError::new("bcm_mirror_destination_create", rv, format!("dst={:?}", dst)));
+            }
+            let dest_id = mdest.mirror_dest_id;
+            let rv = bcm_mirror_port_dest_add(unit, src.as_raw(), flags, dest_id);
+            if rv < 0 {
+                let _ = bcm_mirror_destination_destroy(unit, dest_id);
+                return Err(SdkError::new("bcm_mirror_port_dest_add", rv, format!("src={} flags={:#x} dest={}", src, flags, dest_id)));
+            }
+            Ok(dest_id)
+        }
+    }
+
+    fn mirror_session_destroy(
+        &mut self,
+        unit: i32,
+        src: LogicalPort,
+        dest_id: i32,
+        rx: bool,
+        tx: bool,
+    ) -> Result<(), SdkError> {
+        let mut flags: u32 = 0;
+        if rx {
+            flags |= BCM_MIRROR_PORT_INGRESS;
+        }
+        if tx {
+            flags |= BCM_MIRROR_PORT_EGRESS;
+        }
+        unsafe {
+            let del_rv = if flags != 0 {
+                bcm_mirror_port_dest_delete(unit, src.as_raw(), flags, dest_id)
+            } else {
+                bcm_mirror_port_dest_delete_all(unit, src.as_raw(), BCM_MIRROR_PORT_INGRESS | BCM_MIRROR_PORT_EGRESS)
+            };
+            let destroy_rv = bcm_mirror_destination_destroy(unit, dest_id);
+            if del_rv < 0 && del_rv != BCM_E_NOT_FOUND {
+                return Err(SdkError::new(
+                    "bcm_mirror_port_dest_delete",
+                    del_rv,
+                    format!("src={} dest={}", src, dest_id),
+                ));
+            }
+            if destroy_rv < 0 && destroy_rv != BCM_E_NOT_FOUND {
+                return Err(SdkError::new(
+                    "bcm_mirror_destination_destroy",
+                    destroy_rv,
+                    format!("dest={}", dest_id),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn port_enable_set(&mut self, unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError> {
@@ -2867,101 +3531,141 @@ impl DataplaneBackend for BcmBackend {
     }
 
     fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
-        {
-            let mut guard = LINKSCAN_PORTS
-                .lock()
-                .map_err(|_| SdkError::new("enable_linkscan", -1, "mutex poisoned"))?;
-            let map = guard.get_or_insert_with(HashMap::new);
-            map.clear();
-            for (port, ifname) in port_map {
-                map.insert(port.as_raw(), ifname.clone());
-            }
+        let unit = self.unit;
+        if let Ok(mut q) = LINKSCAN_EVENTS.lock() {
+            q.clear();
         }
-        let rv = unsafe { bcm_linkscan_register(0, Some(linkscan_trampoline)) };
+        for (port, _) in port_map {
+            self.active_ports.insert(*port);
+        }
+        let rv = unsafe { bcm_linkscan_register(unit, Some(linkscan_trampoline)) };
         if rv < 0 {
-            return Err(SdkError::new("bcm_linkscan_register", rv, ""));
+            return Err(SdkError::new("bcm_linkscan_register", rv, format!("unit={}", unit)));
         }
         for (port, ifname) in port_map {
-            let mrv = unsafe { bcm_linkscan_mode_set(0, port.as_raw(), BCM_LINKSCAN_MODE_SW) };
+            let mrv = unsafe { bcm_linkscan_mode_set(unit, port.as_raw(), BCM_LINKSCAN_MODE_SW) };
             if mrv < 0 {
                 return Err(SdkError::new(
                     "bcm_linkscan_mode_set",
                     mrv,
-                    format!("port={} ifname={}", port, ifname),
+                    format!("unit={} port={} ifname={}", unit, port, ifname),
                 ));
             }
         }
-        let rv = unsafe { bcm_linkscan_enable_set(0, interval_us) };
+        let rv = unsafe { bcm_linkscan_enable_set(unit, interval_us) };
         if rv < 0 {
-            return Err(SdkError::new("bcm_linkscan_enable_set", rv, format!("us={}", interval_us)));
+            return Err(SdkError::new("bcm_linkscan_enable_set", rv, format!("unit={} us={}", unit, interval_us)));
         }
         Ok(())
     }
 
-    fn sync_linkscan_ports(&mut self, unit: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
+    fn drain_linkscan_events(&mut self) -> Vec<(LogicalPort, bool)> {
+        let mut drained = Vec::new();
+        if let Ok(mut q) = LINKSCAN_EVENTS.lock() {
+            drained.extend(q.drain(..));
+        }
+        drained
+    }
+
+    fn port_link_status_apply(
+        &mut self,
+        unit: i32,
+        port: LogicalPort,
+        ifname: &str,
+        link_up: bool,
+    ) -> Result<(), SdkError> {
+        let mut an_raw: c_int = 0;
+        let an_rv = unsafe { bcm_port_autoneg_get(unit, port.as_raw(), &mut an_raw) };
+        let autoneg = an_rv >= 0 && an_raw != 0;
+        let mut dup_raw: c_int = 1;
+        let dup_rv = unsafe { bcm_port_duplex_get(unit, port.as_raw(), &mut dup_raw) };
+        let duplex_full = dup_rv < 0 || dup_raw != 0;
+        let next = if link_up {
+            let mut speed: c_int = 0;
+            let srv = unsafe { bcm_port_speed_get(unit, port.as_raw(), &mut speed) };
+            let speed_mbps = if srv >= 0 { speed.max(0) as u32 } else { 0 };
+            CachedPortLink::Up {
+                speed_mbps,
+                autoneg,
+                duplex_full,
+            }
+        } else {
+            CachedPortLink::Down
+        };
+        if !update_port_link_cache(&mut self.link_cache, port, next) {
+            return Ok(());
+        }
+        match next {
+            CachedPortLink::Up {
+                speed_mbps,
+                autoneg,
+                duplex_full,
+            } => {
+                if let Err(e) = crate::platform::write_knet_link_state(ifname, true) {
+                    eprintln!("WARN: write_knet_link_state({}, up): {}", ifname, e);
+                }
+                if let Err(e) = crate::platform::set_knet_ethtool_link_settings(
+                    ifname,
+                    speed_mbps,
+                    true,
+                    autoneg,
+                    duplex_full,
+                ) {
+                    eprintln!("WARN: set_knet_ethtool_link_settings({}, up): {}", ifname, e);
+                }
+            }
+            CachedPortLink::Down => {
+                if let Err(e) = crate::platform::write_knet_link_state(ifname, false) {
+                    eprintln!("WARN: write_knet_link_state({}, down): {}", ifname, e);
+                }
+                if let Err(e) = crate::platform::set_knet_ethtool_link_settings(
+                    ifname,
+                    0,
+                    false,
+                    autoneg,
+                    duplex_full,
+                ) {
+                    eprintln!("WARN: set_knet_ethtool_link_settings({}, down): {}", ifname, e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_linkscan_ports(&mut self, unit: i32, port_map: &[(LogicalPort, String)]) -> Result<Vec<LogicalPort>, SdkError> {
+        let mut down_ports = Vec::new();
         for (port, ifname) in port_map {
             let mut status: c_int = 0;
             let rv = unsafe { ffi::bcm_port_link_status_get(unit, port.as_raw(), &mut status) };
             if rv >= 0 {
-                let mut an_raw: c_int = 0;
-                let an_rv = unsafe { bcm_port_autoneg_get(unit, port.as_raw(), &mut an_raw) };
-                let autoneg = an_rv >= 0 && an_raw != 0;
-                let mut dup_raw: c_int = 1;
-                let dup_rv = unsafe { bcm_port_duplex_get(unit, port.as_raw(), &mut dup_raw) };
-                let duplex_full = dup_rv < 0 || dup_raw != 0;
-                let next = if status != 0 {
-                    let mut speed: c_int = 0;
-                    let srv = unsafe { bcm_port_speed_get(unit, port.as_raw(), &mut speed) };
-                    let speed_mbps = if srv >= 0 { speed.max(0) as u32 } else { 0 };
-                    CachedPortLink::Up { speed_mbps, autoneg, duplex_full }
-                } else {
-                    CachedPortLink::Down
-                };
-                if !update_port_link_cache(&mut self.link_cache, *port, next) {
-                    continue;
+                let link_up = status != 0;
+                let was_up = matches!(self.link_cache.get(port), Some(CachedPortLink::Up { .. }));
+                if was_up && !link_up {
+                    down_ports.push(*port);
                 }
-                match next {
-                    CachedPortLink::Up { speed_mbps, autoneg, duplex_full } => {
-                        let _ = crate::platform::write_knet_link_state(ifname, true);
-                        let _ = crate::platform::set_knet_ethtool_link_settings(
-                            ifname,
-                            speed_mbps,
-                            true,
-                            autoneg,
-                            duplex_full,
-                        );
-                    }
-                    CachedPortLink::Down => {
-                        let _ = crate::platform::write_knet_link_state(ifname, false);
-                        let _ = crate::platform::set_knet_ethtool_link_settings(
-                            ifname,
-                            0,
-                            false,
-                            autoneg,
-                            duplex_full,
-                        );
-                    }
-                }
+                self.port_link_status_apply(unit, *port, ifname, link_up)?;
             }
         }
-        Ok(())
+        Ok(down_ports)
     }
 
     fn stat_sync(&mut self) -> Result<(), SdkError> {
-        let rv = unsafe { bcm_stat_sync(0) };
+        let unit = self.unit;
+        let rv = unsafe { bcm_stat_sync(unit) };
         if rv < 0 {
-            return Err(SdkError::new("bcm_stat_sync", rv, ""));
+            return Err(SdkError::new("bcm_stat_sync", rv, format!("unit={}", unit)));
         }
         Ok(())
     }
 
     fn set_port_sflow(&mut self, port: LogicalPort, ingress_rate: i32) -> Result<(), SdkError> {
-        let rv = unsafe { bcm_port_sample_rate_set(0, port.as_raw(), ingress_rate, 0) };
+        let unit = self.unit;
+        let rv = unsafe { bcm_port_sample_rate_set(unit, port.as_raw(), ingress_rate, 0) };
         if rv < 0 {
             return Err(SdkError::new(
                 "bcm_port_sample_rate_set",
                 rv,
-                format!("port={} rate={}", port, ingress_rate),
+                format!("unit={} port={} rate={}", unit, port, ingress_rate),
             ));
         }
         Ok(())
@@ -2986,12 +3690,15 @@ pub struct DryRunBackend {
     pub port_duplex: BTreeMap<LogicalPort, bool>,
     pub port_phy_controls: BTreeMap<(LogicalPort, u32), u32>,
     pub mock_phy_unavail: BTreeSet<(LogicalPort, u32)>,
+    pub mock_phy_err: BTreeMap<(LogicalPort, u32), i32>,
     pub port_untagged_priority: BTreeMap<LogicalPort, i32>,
     pub port_learn: BTreeMap<LogicalPort, u32>,
     pub flood_blocks: BTreeSet<(LogicalPort, LogicalPort, u32)>,
     pub vt_ports: BTreeMap<LogicalPort, VtPortGroupId>,
     pub knet_vlan_xlates: BTreeMap<(String, u16), u16>,
     pub l2_stations: Vec<L2StationSpec>,
+    pub l2_station_by_id: BTreeMap<i32, L2StationSpec>,
+    pub l2_station_deletes: Vec<i32>,
     pub l2_cache_macs: Vec<UnicastMac>,
     pub l2_cache_indices: BTreeMap<i32, UnicastMac>,
     pub l2_fdb: BTreeMap<(BridgeVid, UnicastMac), LogicalPort>,
@@ -3000,8 +3707,11 @@ pub struct DryRunBackend {
     pub l3_ingresses: BTreeMap<RifId, L3IngressSpec>,
     pub preallocated_traps: BTreeSet<StaticTrapId>,
     pub l3_egresses: BTreeMap<i32, CreatableEgress>,
+    pub l3_egress_destroys: Vec<DynamicEgressId>,
     pub l3_ecmps: BTreeMap<EcmpGroupId, L3EcmpSpec>,
+    pub l3_ecmp_destroys: Vec<EcmpGroupId>,
     pub l3_routes: Vec<L3RouteSpec>,
+    pub fail_route_adds: bool,
     pub l3_route_deletes: Vec<DeletableRoute>,
     pub l3_hosts: Vec<L3HostSpec>,
     pub l3_host_deletes: Vec<(SeededVrf, IpAddr)>,
@@ -3015,15 +3725,24 @@ pub struct DryRunBackend {
     pub field_ranges: BTreeMap<(bool, u16, u16), u32>,
     pub next_field_eid: i32,
     pub mock_field_entry_stats: BTreeMap<i32, (u64, u64)>,
+    pub mock_field_entry_policer_stats: BTreeMap<i32, (u64, u64, u64, u64)>,
+    pub mock_cpu_cosq_stats: BTreeMap<i32, (u64, u64)>,
+    pub mirror_initialized: bool,
+    pub mirror_sessions: BTreeMap<i32, (LogicalPort, PortOrCpu, bool, bool)>,
+    pub next_mirror_dest_id: i32,
+    pub linkscan_last_up: BTreeMap<LogicalPort, bool>,
     pub l3_route_classes: BTreeMap<(i32, RoutePrefix), u32>,
     pub l3_host_classes: BTreeMap<(i32, IpAddr), u32>,
     pub port_enables: BTreeMap<LogicalPort, bool>,
     pub linkscan_interval_us: Option<i32>,
     pub linkscan_ports: BTreeMap<LogicalPort, String>,
+    pub pending_linkscan_events: Vec<(LogicalPort, bool)>,
+    pub applied_link_statuses: Vec<(LogicalPort, String, bool)>,
     pub linkscan_sync_count: usize,
     pub stat_sync_count: usize,
     pub sflow_rates: BTreeMap<LogicalPort, i32>,
     pub sflow_filter_priority: Option<i32>,
+    pub sflow_cosq_mapped: Option<i32>,
     pub sflow_rx_registered: bool,
     pub stat_custom_configs: BTreeMap<(i32, u32), u32>,
     pub stat_custom_triggers: BTreeMap<(i32, u32), Vec<u32>>,
@@ -3182,8 +3901,9 @@ impl DataplaneBackend for DryRunBackend {
         Ok(())
     }
     fn port_frame_max_set(&mut self, _unit: i32, port: LogicalPort, size: i32) -> Result<(), SdkError> {
-        self.port_frame_max.insert(port, size);
-        self.ops_log.push(format!("port_frame_max_set(port={}, size={})", port, size));
+        let clamped = size.clamp(0, HW_FRAME_MAX_BYTES);
+        self.port_frame_max.insert(port, clamped);
+        self.ops_log.push(format!("port_frame_max_set(port={}, size={})", port, clamped));
         Ok(())
     }
 
@@ -3218,6 +3938,13 @@ impl DataplaneBackend for DryRunBackend {
     }
 
     fn port_phy_control_set(&mut self, _unit: i32, port: LogicalPort, ctrl_type: u32, value: u32) -> Result<(), SdkError> {
+        if let Some(&code) = self.mock_phy_err.get(&(port, ctrl_type)) {
+            return Err(SdkError::new(
+                "bcm_port_phy_control_set",
+                code,
+                format!("port={} type={} mock error {}", port, ctrl_type, code),
+            ));
+        }
         if self.mock_phy_unavail.contains(&(port, ctrl_type)) {
             return Err(SdkError::new(
                 "bcm_port_phy_control_set",
@@ -3231,6 +3958,13 @@ impl DataplaneBackend for DryRunBackend {
     }
 
     fn port_phy_control_get(&mut self, _unit: i32, port: LogicalPort, ctrl_type: u32) -> Result<u32, SdkError> {
+        if let Some(&code) = self.mock_phy_err.get(&(port, ctrl_type)) {
+            return Err(SdkError::new(
+                "bcm_port_phy_control_get",
+                code,
+                format!("port={} type={} mock error {}", port, ctrl_type, code),
+            ));
+        }
         if self.mock_phy_unavail.contains(&(port, ctrl_type)) {
             return Err(SdkError::new(
                 "bcm_port_phy_control_get",
@@ -3302,7 +4036,16 @@ impl DataplaneBackend for DryRunBackend {
 
     fn l2_station_add(&mut self, spec: &L2StationSpec) -> Result<i32, SdkError> {
         self.l2_stations.push(spec.clone());
-        Ok(self.l2_stations.len() as i32)
+        let id = self.l2_stations.len() as i32;
+        self.l2_station_by_id.insert(id, spec.clone());
+        Ok(id)
+    }
+
+    fn l2_station_delete(&mut self, _unit: i32, station_id: i32) -> Result<(), SdkError> {
+        self.l2_station_by_id.remove(&station_id);
+        self.l2_station_deletes.push(station_id);
+        self.ops_log.push(format!("l2_station_delete(id={})", station_id));
+        Ok(())
     }
 
     fn l2_cache_router_mac_add(&mut self, _unit: i32, mac: UnicastMac) -> Result<i32, SdkError> {
@@ -3384,7 +4127,9 @@ impl DataplaneBackend for DryRunBackend {
     }
 
     fn l3_intf_create(&mut self, spec: &L3IntfSpec) -> Result<RifId, SdkError> {
-        self.l3_intfs.insert(spec.intf_id, spec.clone());
+        let mut stored = spec.clone();
+        stored.mtu = spec.mtu.clamp(0, HW_FRAME_MAX_BYTES);
+        self.l3_intfs.insert(spec.intf_id, stored);
         Ok(spec.intf_id)
     }
 
@@ -3428,6 +4173,13 @@ impl DataplaneBackend for DryRunBackend {
         Ok(raw_id)
     }
 
+    fn l3_egress_destroy(&mut self, _unit: i32, id: DynamicEgressId) -> Result<(), SdkError> {
+        self.l3_egresses.remove(&id.as_raw());
+        self.l3_egress_destroys.push(id);
+        self.ops_log.push(format!("l3_egress_destroy(id={})", id.as_raw()));
+        Ok(())
+    }
+
     fn l3_egress_ecmp_create(&mut self, spec: &L3EcmpSpec) -> Result<EcmpGroupId, SdkError> {
         for &path in spec.paths.as_slice() {
             if !self.l3_egresses.contains_key(&path.as_raw()) {
@@ -3442,7 +4194,17 @@ impl DataplaneBackend for DryRunBackend {
         Ok(spec.ecmp_id)
     }
 
+    fn l3_egress_ecmp_destroy(&mut self, _unit: i32, id: EcmpGroupId) -> Result<(), SdkError> {
+        self.l3_ecmps.remove(&id);
+        self.l3_ecmp_destroys.push(id);
+        self.ops_log.push(format!("l3_egress_ecmp_destroy(id={})", id.as_raw()));
+        Ok(())
+    }
+
     fn l3_route_add(&mut self, spec: &L3RouteSpec) -> Result<(), SdkError> {
+        if self.fail_route_adds {
+            return Err(SdkError::new("l3_route_add", -4, "injected route add failure"));
+        }
         match spec.target {
             RouteTarget::Ecmp(ecmp_id) => {
                 if !self.l3_ecmps.contains_key(&ecmp_id) {
@@ -3542,6 +4304,7 @@ impl DataplaneBackend for DryRunBackend {
 
     fn knet_sflow_filter_create(&mut self, _unit: i32, priority: i32) -> Result<i32, SdkError> {
         self.sflow_filter_priority = Some(priority);
+        self.sflow_cosq_mapped = Some(SFLOW_RX_COSQ);
         Ok(999)
     }
 
@@ -3631,6 +4394,60 @@ impl DataplaneBackend for DryRunBackend {
         Ok(*self.mock_field_entry_stats.get(&eid).unwrap_or(&(0, 0)))
     }
 
+    fn field_entry_policer_stat_get(&mut self, _unit: i32, eid: i32) -> Result<(u64, u64, u64, u64), SdkError> {
+        if let Some(&v) = self.mock_field_entry_policer_stats.get(&eid) {
+            return Ok(v);
+        }
+        if let Some(&(p, b)) = self.mock_field_entry_stats.get(&eid) {
+            return Ok((p, 0, b, 0));
+        }
+        Ok((0, 0, 0, 0))
+    }
+
+    fn cpu_cosq_stat_get(&mut self, _unit: i32, cosq: i32) -> Result<(u64, u64), SdkError> {
+        Ok(*self.mock_cpu_cosq_stats.get(&cosq).unwrap_or(&(0, 0)))
+    }
+
+    fn mirror_init(&mut self, _unit: i32) -> Result<(), SdkError> {
+        self.mirror_initialized = true;
+        self.ops_log.push("mirror_init".to_string());
+        Ok(())
+    }
+
+    fn mirror_session_create(
+        &mut self,
+        _unit: i32,
+        src: LogicalPort,
+        dst: PortOrCpu,
+        rx: bool,
+        tx: bool,
+    ) -> Result<i32, SdkError> {
+        if !rx && !tx {
+            return Err(SdkError::new("mirror_session_create", BCM_E_PARAM, "rx or tx must be true"));
+        }
+        if self.next_mirror_dest_id <= 0 {
+            self.next_mirror_dest_id = 1;
+        }
+        let dest_id = self.next_mirror_dest_id;
+        self.next_mirror_dest_id += 1;
+        self.mirror_sessions.insert(dest_id, (src, dst, rx, tx));
+        self.ops_log.push(format!("mirror_session_create(src={}, dst={:?}, rx={}, tx={}, dest={})", src, dst, rx, tx, dest_id));
+        Ok(dest_id)
+    }
+
+    fn mirror_session_destroy(
+        &mut self,
+        _unit: i32,
+        src: LogicalPort,
+        dest_id: i32,
+        rx: bool,
+        tx: bool,
+    ) -> Result<(), SdkError> {
+        self.mirror_sessions.remove(&dest_id);
+        self.ops_log.push(format!("mirror_session_destroy(src={}, dest={}, rx={}, tx={})", src, dest_id, rx, tx));
+        Ok(())
+    }
+
     fn port_enable_set(&mut self, _unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError> {
         self.port_enables.insert(port, enable);
         Ok(())
@@ -3679,9 +4496,38 @@ impl DataplaneBackend for DryRunBackend {
         Ok(())
     }
 
-    fn sync_linkscan_ports(&mut self, _unit: i32, _port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
-        self.linkscan_sync_count += 1;
+    fn drain_linkscan_events(&mut self) -> Vec<(LogicalPort, bool)> {
+        std::mem::take(&mut self.pending_linkscan_events)
+    }
+
+    fn port_link_status_apply(
+        &mut self,
+        _unit: i32,
+        port: LogicalPort,
+        ifname: &str,
+        link_up: bool,
+    ) -> Result<(), SdkError> {
+        self.linkscan_last_up.insert(port, link_up);
+        self.applied_link_statuses
+            .push((port, ifname.to_string(), link_up));
+        self.ops_log.push(format!(
+            "port_link_status_apply(port={}, ifname={}, up={})",
+            port, ifname, link_up
+        ));
         Ok(())
+    }
+
+    fn sync_linkscan_ports(&mut self, _unit: i32, port_map: &[(LogicalPort, String)]) -> Result<Vec<LogicalPort>, SdkError> {
+        self.linkscan_sync_count += 1;
+        let mut down_ports = Vec::new();
+        for (port, _) in port_map {
+            let up = *self.mock_port_link_up.get(port).unwrap_or(&true);
+            let was_up = self.linkscan_last_up.insert(*port, up).unwrap_or(false);
+            if was_up && !up {
+                down_ports.push(*port);
+            }
+        }
+        Ok(down_ports)
     }
 
     fn stat_sync(&mut self) -> Result<(), SdkError> {
@@ -3703,7 +4549,7 @@ mod tests {
     #[test]
     fn verify_all_sdk_symbols_linked() {
         let syms = BcmBackend::symbol_table();
-        assert_eq!(syms.len(), 97);
+        assert_eq!(syms.len(), 110);
         for (name, addr) in syms {
             assert_ne!(addr, 0, "SDK symbol {} resolved to 0", name);
         }
@@ -3713,6 +4559,13 @@ mod tests {
     fn soc_knet_vectors_layout() {
         assert_eq!(std::mem::size_of::<kcom_chan_t>(), 32);
         assert_eq!(std::mem::size_of::<soc_knet_vectors_t>(), 48);
+        #[cfg(feature = "openbcm")]
+        {
+            assert_eq!(std::mem::size_of::<ffi::bcm_mirror_destination_t>(), 544);
+            assert_eq!(std::mem::align_of::<ffi::bcm_mirror_destination_t>(), 8);
+        }
+        assert_eq!(BCM_MIRROR_PORT_INGRESS, 0x0000_0002);
+        assert_eq!(BCM_MIRROR_PORT_EGRESS, 0x0000_0004);
     }
 
     #[test]
@@ -3847,6 +4700,107 @@ mod tests {
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000, autoneg: false, duplex_full: true }));
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000, autoneg: true, duplex_full: true }));
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Down));
+    }
+
+    #[test]
+    fn sflow_rx_reason_helpers_distinguish_pure_sample_from_dual_reason_control_packets() {
+        let mut pbits = [0u32; 4];
+        assert!(!rx_reasons_has_sample_source(&pbits));
+        assert!(!rx_reasons_has_only_sample_source(&pbits));
+
+        // Pure bcmRxReasonSampleSource (bit 60 -> word 1, bit 28)
+        pbits[1] = 1u32 << 28;
+        assert!(rx_reasons_has_sample_source(&pbits));
+        assert!(rx_reasons_has_only_sample_source(&pbits));
+
+        // Dual-reason control-plane packet (e.g. SampleSource + ARP/L3Slowpath)
+        pbits[0] = 1u32 << 3;
+        assert!(rx_reasons_has_sample_source(&pbits));
+        assert!(!rx_reasons_has_only_sample_source(&pbits));
+
+        // Same-word extra reason bit
+        pbits[0] = 0;
+        pbits[1] |= 1u32 << 2;
+        assert!(rx_reasons_has_sample_source(&pbits));
+        assert!(!rx_reasons_has_only_sample_source(&pbits));
+    }
+
+    #[test]
+    fn sflow_rx_drops_is_cumulative_and_non_resetting() {
+        let before = sflow_rx_drops_total();
+        SFLOW_RX_DROPS.fetch_add(3, Ordering::Relaxed);
+        let after1 = take_sflow_rx_drops();
+        let after2 = take_sflow_rx_drops();
+        assert_eq!(after1, before.wrapping_add(3));
+        assert_eq!(after2, after1);
+        assert_eq!(sflow_rx_drops_total(), after1);
+    }
+
+    #[test]
+    fn diag_tmp_file_uses_0600_mode_and_truncates_over_cap() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("lypy-diag-cap-test-{}.tmp", std::process::id()));
+        create_diag_tmp_file_0600(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        std::fs::write(&path, "hello diag\n").unwrap();
+        assert_eq!(read_bounded_diag_file(&path, 64).unwrap(), "hello diag\n");
+
+        std::fs::write(&path, vec![b'A'; 100]).unwrap();
+        let truncated = read_bounded_diag_file(&path, 32).unwrap();
+        assert!(truncated.starts_with(&"A".repeat(32)));
+        assert!(truncated.ends_with(DIAG_TRUNCATED_SUFFIX));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mtu_and_frame_max_clamp_to_16383_and_dry_run_supports_new_trait_methods() {
+        let mut dry = DryRunBackend::new();
+        let lp = LogicalPort::try_new(1).unwrap();
+        dry.port_frame_max_set(0, lp, 20_000).unwrap();
+        assert_eq!(dry.port_frame_max.get(&lp), Some(&HW_FRAME_MAX_BYTES));
+
+        let vrf0 = SeededVrf::mint_after_alpm_seed(crate::types::VrfId::Default);
+        let rif = RifId::try_new(1).unwrap();
+        dry.l3_intf_create(&L3IntfSpec {
+            unit: 0,
+            intf_id: rif,
+            vid: RifVlan::UntaggedPort(lp.internal_pvid()),
+            vrf: vrf0,
+            mac: UnicastMac::try_new([0x02, 0x4c, 0x59, 0x00, 0x00, 0x01]).unwrap(),
+            mtu: 65_535,
+            with_id: true,
+        })
+        .unwrap();
+        assert_eq!(dry.l3_intfs.get(&rif).unwrap().mtu, HW_FRAME_MAX_BYTES);
+
+        let sid = dry
+            .l2_station_add(&L2StationSpec::exact(
+                0,
+                UnicastMac::try_new([0x02, 0x4c, 0x59, 0x00, 0x00, 0x02]).unwrap(),
+                0,
+                1,
+            ))
+            .unwrap();
+        dry.l2_station_delete(0, sid).unwrap();
+        assert_eq!(dry.l2_station_deletes, vec![sid]);
+        assert!(!dry.l2_station_by_id.contains_key(&sid));
+
+        dry.pending_linkscan_events.push((lp, false));
+        assert_eq!(dry.drain_linkscan_events(), vec![(lp, false)]);
+        assert!(dry.drain_linkscan_events().is_empty());
+
+        dry.port_link_status_apply(0, lp, "swp1", false).unwrap();
+        assert_eq!(
+            dry.applied_link_statuses,
+            vec![(lp, "swp1".to_string(), false)]
+        );
+        assert_eq!(dry.linkscan_last_up.get(&lp), Some(&false));
+
+        dry.knet_sflow_filter_create(0, 10).unwrap();
+        assert_eq!(dry.sflow_cosq_mapped, Some(SFLOW_RX_COSQ));
     }
 
 }

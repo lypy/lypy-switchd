@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{DevlinkConfig, PortEntry};
+use crate::config::{CageConfig, DevlinkConfig, PortEntry};
 use crate::platform::{PlatformStatus, RUNTIME_QSFP_I2C_DIR};
 use crate::sdk::SdkError;
 
@@ -34,6 +34,7 @@ pub struct EcmpAllocatorParams {
 pub struct ChassisHwState {
     pub sysfs_root: PathBuf,
     pub status: PlatformStatus,
+    pub qsfp_present_mask: Option<u32>,
 }
 
 impl ChassisHwState {
@@ -41,6 +42,7 @@ impl ChassisHwState {
         Self {
             sysfs_root: sysfs_root.as_ref().to_path_buf(),
             status: PlatformStatus::default(),
+            qsfp_present_mask: None,
         }
     }
 }
@@ -86,6 +88,9 @@ pub trait SwitchBoard: Send + Sync {
 
     fn cages(&self) -> &'static [BoardCageWiring];
     fn non_port_valid_bits(&self) -> &'static [u16];
+    fn validate_cages(&self, _cages: &[CageConfig]) -> Result<(), String> {
+        Ok(())
+    }
     fn render_bcm_config(&self, base_bcm: &str, devlink: &DevlinkConfig) -> Result<String, String>;
     fn render_bcm_config_and_porttab(
         &self,
@@ -119,9 +124,42 @@ pub trait SwitchBoard: Send + Sync {
         cage: u8,
     ) -> PathBuf;
     fn init_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String>;
+    fn init_chassis_hw_deferred_wdt(&self, state: &mut ChassisHwState) -> Result<(), String> {
+        self.init_chassis_hw(state)
+    }
     fn poll_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String>;
-    fn disarm_chassis_hw(&self, _state: &mut ChassisHwState) -> Result<(), String> {
+    fn kick_watchdog_at(&self, _sysfs_root: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn disarm_watchdog_at(&self, _sysfs_root: &Path) -> Result<(), String> {
         Ok(())
+    }
+    fn kick_watchdog_hw(&self, state: &mut ChassisHwState) -> Result<bool, String> {
+        let kicked = self.kick_watchdog_at(&state.sysfs_root)?;
+        state.status.watchdog_kicked = kicked;
+        Ok(kicked)
+    }
+    fn disarm_chassis_hw(&self, state: &mut ChassisHwState) -> Result<(), String> {
+        self.disarm_watchdog_at(&state.sysfs_root)?;
+        state.status.watchdog_kicked = false;
+        Ok(())
+    }
+    fn read_qsfp_presence_mask(&self) -> Option<u32> {
+        None
+    }
+    fn read_qsfp_presence_mask_at(&self, _sysfs_root: &Path) -> Option<u32> {
+        self.read_qsfp_presence_mask()
+    }
+    fn reset_qsfp_cage_hw(&self, _cage: u8, _pulse: bool) -> Result<String, String> {
+        Err("qsfp-reset not supported on this board".into())
+    }
+    fn reset_qsfp_cage_hw_at(
+        &self,
+        _sysfs_root: &Path,
+        cage: u8,
+        pulse: bool,
+    ) -> Result<String, String> {
+        self.reset_qsfp_cage_hw(cage, pulse)
     }
 
     fn cage_wiring(&self, cage: u8) -> Option<&'static BoardCageWiring> {

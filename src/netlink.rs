@@ -15,6 +15,7 @@ pub const NETLINK_ROUTE: c_int = 0;
 pub const NLM_F_REQUEST: u16 = 0x01;
 pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
+pub const NLM_F_DUMP_INTR: u16 = 0x10;
 pub const NLM_F_REPLACE: u16 = 0x100;
 pub const NLM_F_DUMP: u16 = 0x300;
 pub const NLM_F_CREATE: u16 = 0x400;
@@ -43,6 +44,8 @@ pub const RTM_GETTFILTER: u16 = 46;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
+pub const RTM_NEWVLAN: u16 = 112;
+pub const RTM_DELVLAN: u16 = 113;
 
 pub const RTMGRP_LINK: u32 = 0x1;
 pub const RTMGRP_NEIGH: u32 = 0x4;
@@ -52,6 +55,7 @@ pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 pub const RTMGRP_IPV6_IFADDR: u32 = 0x100;
 pub const RTMGRP_IPV6_ROUTE: u32 = 0x400;
 pub const RTMGRP_NEXTHOP: u32 = 1u32 << 31;
+pub const RTNLGRP_BRVLAN: c_int = 33;
 
 pub const IFLA_ADDRESS: u16 = 1;
 pub const IFLA_IFNAME: u16 = 3;
@@ -61,17 +65,32 @@ pub const IFLA_MASTER: u16 = 10;
 pub const IFLA_PROTINFO: u16 = 12;
 pub const IFLA_BRPORT_STATE: u16 = 1;
 pub const IFLA_LINKINFO: u16 = 18;
+pub const IFLA_EXT_MASK: u16 = 29;
+pub const RTEXT_FILTER_BRVLAN: u32 = 1 << 1;
+pub const RTEXT_FILTER_BRVLAN_COMPRESSED: u32 = 1 << 2;
 pub const IFLA_INFO_KIND: u16 = 1;
 pub const IFLA_INFO_DATA: u16 = 2;
 pub const IFLA_VLAN_ID: u16 = 1;
+pub const IFLA_VLAN_PROTOCOL: u16 = 5;
 pub const IFLA_VRF_TABLE: u16 = 1;
 
 pub const IFA_ADDRESS: u16 = 1;
 pub const IFA_LOCAL: u16 = 2;
 pub const IFA_LABEL: u16 = 3;
+pub const IFA_FLAGS: u16 = 8;
+pub const IFA_F_OPTIMISTIC: u32 = 0x04;
+pub const IFA_F_DADFAILED: u32 = 0x08;
+pub const IFA_F_TENTATIVE: u32 = 0x40;
 
 pub const NDA_DST: u16 = 1;
 pub const NDA_LLADDR: u16 = 2;
+pub const NDA_VLAN: u16 = 5;
+pub const NUD_INCOMPLETE: u16 = 0x01;
+pub const NUD_FAILED: u16 = 0x20;
+pub const NUD_PERMANENT: u16 = 0x80;
+pub const NTF_PROXY: u8 = 0x08;
+pub const NTF_EXT_LEARNED: u8 = 0x10;
+pub const NTF_STICKY: u8 = 0x40;
 
 pub const RTA_DST: u16 = 1;
 pub const RTA_OIF: u16 = 4;
@@ -82,12 +101,18 @@ pub const RTA_MULTIPATH: u16 = 9;
 pub const RTA_TABLE: u16 = 15;
 pub const RTA_VIA: u16 = 18;
 pub const RTA_NH_ID: u16 = 30;
+pub const RTM_F_CLONED: u32 = 0x200;
+pub const RTNH_F_DEAD: u32 = 1;
+pub const RTNH_F_LINKDOWN: u32 = 16;
 
 pub const NHA_ID: u16 = 1;
 pub const NHA_GROUP: u16 = 2;
+pub const NHA_GROUP_TYPE: u16 = 3;
 pub const NHA_BLACKHOLE: u16 = 4;
 pub const NHA_OIF: u16 = 5;
 pub const NHA_GATEWAY: u16 = 6;
+pub const NHA_FDB: u16 = 8;
+pub const NEXTHOP_GRP_TYPE_RES: u16 = 1;
 
 pub const AF_BRIDGE: u8 = 7;
 pub const AF_INET: u8 = 2;
@@ -98,14 +123,22 @@ pub const BRIDGE_VLAN_INFO_PVID: u16 = 1 << 1;
 pub const BRIDGE_VLAN_INFO_UNTAGGED: u16 = 1 << 2;
 pub const BRIDGE_VLAN_INFO_RANGE_BEGIN: u16 = 1 << 3;
 pub const BRIDGE_VLAN_INFO_RANGE_END: u16 = 1 << 4;
+pub const BRIDGE_VLANDB_ENTRY: u16 = 1;
+pub const BRIDGE_VLANDB_ENTRY_INFO: u16 = 1;
+pub const BRIDGE_VLANDB_ENTRY_RANGE: u16 = 2;
+pub const MSG_PEEK: c_int = 0x02;
+pub const MSG_TRUNC: c_int = 0x20;
 pub const MSG_DONTWAIT: c_int = 0x40;
 
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
 pub const RTN_BROADCAST: u8 = 3;
 pub const RTN_ANYCAST: u8 = 4;
+pub const RTN_MULTICAST: u8 = 5;
 pub const RTN_BLACKHOLE: u8 = 6;
 pub const RTN_UNREACHABLE: u8 = 7;
+pub const RTN_PROHIBIT: u8 = 8;
+pub const RTN_THROW: u8 = 9;
 
 pub const TC_H_CLSACT: u32 = 0xffff_fff1;
 pub const TC_H_MIN_INGRESS: u32 = 0xffff_fff2;
@@ -152,6 +185,8 @@ pub const TCA_FLOWER_KEY_PORT_DST_MAX: u16 = 90;
 pub const TCA_ACT_KIND: u16 = 1;
 pub const TCA_ACT_OPTIONS: u16 = 2;
 pub const TCA_GACT_PARMS: u16 = 2;
+pub const TCA_GACT_PROB: u16 = 3;
+pub const TCA_CLS_FLAGS_SKIP_HW: u32 = 1 << 0;
 pub const TC_ACT_OK: i32 = 0;
 pub const TC_ACT_SHOT: i32 = 2;
 pub const ETH_P_IP: u16 = 0x0800;
@@ -162,6 +197,7 @@ pub const TCA_VLAN_ACT_POP: i32 = 1;
 pub const TCA_VLAN_ACT_MODIFY: i32 = 3;
 pub const TC_ACT_PIPE: i32 = 3;
 pub const NLA_F_NESTED: u16 = 1 << 15;
+pub const NLA_TYPE_MASK: u16 = 0x3fff;
 pub const ETH_P_8021Q: u16 = 0x8100;
 
 // Linux socket option constants (used on AF_NETLINK sockets).
@@ -169,7 +205,10 @@ const SOL_SOCKET: c_int = 1;
 const SO_RCVBUF: c_int = 8;
 const SO_RCVBUFFORCE: c_int = 33;
 const SOL_NETLINK: c_int = 270;
-const NETLINK_NO_ENOBUFS: c_int = 5;
+const NETLINK_ADD_MEMBERSHIP: c_int = 1;
+pub const ENOBUFS: i32 = 105;
+pub const MAX_EVENTS_PER_POLL: usize = 2048;
+const MAX_DUMP_INTR_RETRIES: usize = 5;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -298,6 +337,15 @@ pub struct TcVlan {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct BrVlanMsg {
+    pub family: u8,
+    pub reserved1: u8,
+    pub reserved2: u16,
+    pub ifindex: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct PollFd {
     pub fd: c_int,
     pub events: i16,
@@ -314,6 +362,13 @@ unsafe extern "C" {
         optval: *const c_void,
         optlen: u32,
     ) -> c_int;
+    fn getsockopt(
+        fd: c_int,
+        level: c_int,
+        optname: c_int,
+        optval: *mut c_void,
+        optlen: *mut u32,
+    ) -> c_int;
     fn send(sockfd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
     fn recv(sockfd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
     fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
@@ -329,6 +384,8 @@ pub enum LinkKind {
     Bridge,
     Vlan,
     Vrf,
+    Bond,
+    Other(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +441,7 @@ pub struct RouteInfo {
     pub prefix: RoutePrefix,
     pub action: RouteAction,
     pub protocol: String,
+    pub metric: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +452,18 @@ pub enum NetlinkEvent {
     BridgeVlan(BridgeVlanInfo),
     BridgeVlanDel { ifname: String, vids: Vec<BridgeVid> },
     BridgePortStp { ifname: String, state: u8 },
+    BridgeFdbAdd {
+        dev: String,
+        mac: UnicastMac,
+        vid: Option<BridgeVid>,
+        is_extern_learn: bool,
+        is_sticky: bool,
+    },
+    BridgeFdbDel {
+        dev: String,
+        mac: UnicastMac,
+        vid: Option<BridgeVid>,
+    },
     NewAddr(AddrInfo),
     DelAddr(AddrInfo),
     NewNeigh(NeighInfo),
@@ -401,7 +471,12 @@ pub enum NetlinkEvent {
     NewNexthop(NexthopInfo),
     DelNexthop { id: NexthopId },
     NewRoute(RouteInfo),
-    DelRoute { table: String, prefix: RoutePrefix },
+    DelRoute {
+        table: String,
+        prefix: RoutePrefix,
+        metric: Option<u32>,
+        protocol: Option<String>,
+    },
     TcChanged { ifindex: i32 },
     TcFlowerAdd(TcFlowerFilter),
     TcFlowerDel {
@@ -412,6 +487,12 @@ pub enum NetlinkEvent {
     },
 }
 
+#[derive(Debug, Default)]
+pub struct PollOutcome {
+    pub events: Vec<NetlinkEvent>,
+    pub overflowed: bool,
+}
+
 pub struct NetlinkSocket {
     fd: c_int,
     seq: u32,
@@ -419,7 +500,7 @@ pub struct NetlinkSocket {
     table_to_vrf: BTreeMap<u32, String>,
 }
 
-const COMMAND_SOCKET_RCVBUF_BYTES: c_int = 256 * 1024;
+const COMMAND_SOCKET_RCVBUF_BYTES: c_int = 4 * 1024 * 1024;
 const EVENT_SOCKET_RCVBUF_BYTES: c_int = 64 * 1024 * 1024;
 
 impl NetlinkSocket {
@@ -456,16 +537,25 @@ impl NetlinkSocket {
                 )
             };
         }
-        let no_enobufs: c_int = 1;
-        let _ = unsafe {
-            setsockopt(
+        let mut actual_rcvbuf: c_int = 0;
+        let mut optlen = std::mem::size_of::<c_int>() as u32;
+        if unsafe {
+            getsockopt(
                 fd,
-                SOL_NETLINK,
-                NETLINK_NO_ENOBUFS,
-                &no_enobufs as *const c_int as *const c_void,
-                std::mem::size_of::<c_int>() as u32,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                &mut actual_rcvbuf as *mut c_int as *mut c_void,
+                &mut optlen,
             )
-        };
+        } == 0
+            && subscribe_groups != 0
+            && actual_rcvbuf < rcvbuf / 2
+        {
+            eprintln!(
+                "WARN: netlink event socket SO_RCVBUF={} is below requested {}; ENOBUFS risk under BGP churn",
+                actual_rcvbuf, rcvbuf
+            );
+        }
         let sa = SockAddrNl {
             nl_family: AF_NETLINK as u16,
             nl_pad: 0,
@@ -484,6 +574,20 @@ impl NetlinkSocket {
             unsafe { close(fd) };
             return Err(format!("bind(AF_NETLINK) failed: {}", err));
         }
+        // Subscribe to RTNLGRP_BRVLAN (group 33, outside 32-bit nl_groups bitmask) whenever
+        // link notifications are requested so RTM_NEWVLAN/RTM_DELVLAN are received live.
+        if (subscribe_groups & RTMGRP_LINK) != 0 {
+            let group = RTNLGRP_BRVLAN;
+            let _ = unsafe {
+                setsockopt(
+                    fd,
+                    SOL_NETLINK,
+                    NETLINK_ADD_MEMBERSHIP,
+                    &group as *const c_int as *const c_void,
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
+        }
         Ok(Self {
             fd,
             seq: 1,
@@ -496,11 +600,55 @@ impl NetlinkSocket {
         self.table_to_vrf.insert(table, name);
     }
 
-    pub fn send_dump(&mut self, msg_type: u16, family: u8) -> Result<u32, String> {
-        let seq = self.seq;
-        self.seq = self.seq.wrapping_add(1);
+    pub fn adopt_maps_from(&mut self, other: &NetlinkSocket) {
+        self.ifindex_to_name = other.ifindex_to_name.clone();
+        self.table_to_vrf = other.table_to_vrf.clone();
+    }
 
-        let n = if msg_type == RTM_GETNEXTHOP {
+    pub fn ifindex_to_name_snapshot(&self) -> BTreeMap<i32, String> {
+        self.ifindex_to_name.clone()
+    }
+
+    fn recv_datagram(&self, buf: &mut Vec<u8>, flags: c_int) -> Result<usize, std::io::Error> {
+        loop {
+            let peek_n = unsafe {
+                recv(
+                    self.fd,
+                    std::ptr::null_mut(),
+                    0,
+                    flags | MSG_PEEK | MSG_TRUNC,
+                )
+            };
+            if peek_n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            let needed = (peek_n as usize).max(65536);
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
+            let n = unsafe { recv(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), flags) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+
+    pub fn send_dump(&mut self, msg_type: u16, family: u8) -> Result<u32, String> {
+        let seq = self.next_seq();
+
+        let n = if msg_type == RTM_GETLINK && family == AF_BRIDGE {
+            let msg = build_bridge_link_dump_req(seq);
+            unsafe { send(self.fd, msg.as_ptr() as *const c_void, msg.len(), 0) }
+        } else if msg_type == RTM_GETNEXTHOP {
             #[repr(C)]
             struct NhDumpReq {
                 hdr: NlMsgHdr,
@@ -562,80 +710,142 @@ impl NetlinkSocket {
     }
 
     pub fn dump_all(&mut self, msg_type: u16, family: u8) -> Result<Vec<NetlinkEvent>, String> {
-        let _seq = self.send_dump(msg_type, family)?;
-        let mut events = Vec::new();
         let mut buf = vec![0u8; 65536];
-        loop {
-            let n = unsafe { recv(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
-            if n < 0 {
-                return Err(format!("recv dump failed: {}", std::io::Error::last_os_error()));
+        for attempt in 0..MAX_DUMP_INTR_RETRIES {
+            let seq = self.send_dump(msg_type, family)?;
+            let mut events = Vec::new();
+            let mut pending_links: Vec<(usize, Option<i32>, Option<i32>)> = Vec::new();
+            let mut dump_intr = false;
+            loop {
+                let n = self
+                    .recv_datagram(&mut buf, 0)
+                    .map_err(|e| format!("recv dump failed: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                let batch = parse_netlink_buffer_internal(
+                    &buf[..n],
+                    Some(seq),
+                    &mut self.ifindex_to_name,
+                    &mut self.table_to_vrf,
+                    false,
+                )?;
+                let base = events.len();
+                for (rel_idx, link_idx, master_idx) in batch.pending_links {
+                    pending_links.push((base + rel_idx, link_idx, master_idx));
+                }
+                events.extend(batch.events);
+                if batch.dump_intr {
+                    dump_intr = true;
+                }
+                if batch.done {
+                    break;
+                }
             }
-            let (parsed, done) = parse_netlink_buffer(
-                &buf[..n as usize],
-                &mut self.ifindex_to_name,
-                &mut self.table_to_vrf,
-            )?;
-            events.extend(parsed);
-            if done {
-                break;
+            if dump_intr && attempt + 1 < MAX_DUMP_INTR_RETRIES {
+                eprintln!(
+                    "INFO: netlink dump (type={} family={}) set NLM_F_DUMP_INTR; retrying ({}/{})",
+                    msg_type,
+                    family,
+                    attempt + 1,
+                    MAX_DUMP_INTR_RETRIES
+                );
+                continue;
             }
+            resolve_pending_link_refs(&mut events, &pending_links, &self.ifindex_to_name);
+            if msg_type == RTM_GETLINK && family == 0 {
+                let mut vrf_events = Vec::new();
+                for ev in &events {
+                    if let NetlinkEvent::NewLink(li) = ev
+                        && li.kind == LinkKind::Vrf
+                        && let Some(tbl) = li.vrf_table
+                    {
+                        vrf_events.push(NetlinkEvent::VrfTable {
+                            name: li.ifname.clone(),
+                            table: tbl,
+                        });
+                    }
+                }
+                if !vrf_events.is_empty() {
+                    vrf_events.extend(events);
+                    events = vrf_events;
+                }
+            }
+            return Ok(events);
         }
-        Ok(events)
+        Err(format!(
+            "netlink dump (type={} family={}) exceeded NLM_F_DUMP_INTR retries",
+            msg_type, family
+        ))
     }
 
     pub fn dump_tfilters_ingress(&mut self, ifindex: i32) -> Result<Vec<NetlinkEvent>, String> {
         if ifindex <= 0 {
             return Ok(Vec::new());
         }
-        let seq = self.next_seq();
-        let mut msg = Vec::with_capacity(64);
-        let hdr = NlMsgHdr {
-            nlmsg_len: 0,
-            nlmsg_type: RTM_GETTFILTER,
-            nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
-            nlmsg_seq: seq,
-            nlmsg_pid: 0,
-        };
-        let tc = TcMsg {
-            tcm_family: 0,
-            tcm__pad1: 0,
-            tcm__pad2: 0,
-            tcm_ifindex: ifindex,
-            tcm_handle: 0,
-            tcm_parent: TC_H_MIN_INGRESS,
-            tcm_info: 0,
-        };
-        append_nlmsghdr_and_tcmsg(&mut msg, hdr, tc);
-        let total_len = msg.len() as u32;
-        msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
-        let n = unsafe { send(self.fd, msg.as_ptr() as *const c_void, msg.len(), 0) };
-        if n < 0 {
-            return Err(format!("send RTM_GETTFILTER failed: {}", std::io::Error::last_os_error()));
-        }
-        let mut events = Vec::new();
         let mut buf = vec![0u8; 65536];
-        loop {
-            let n = unsafe { recv(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
-            if n < 0 {
-                return Err(format!("recv RTM_GETTFILTER failed: {}", std::io::Error::last_os_error()));
-            }
-            let (parsed, done) = match parse_netlink_buffer(
-                &buf[..n as usize],
-                &mut self.ifindex_to_name,
-                &mut self.table_to_vrf,
-            ) {
-                Ok(pair) => pair,
-                Err(_) => break,
+        for attempt in 0..MAX_DUMP_INTR_RETRIES {
+            let seq = self.next_seq();
+            let mut msg = Vec::with_capacity(64);
+            let hdr = NlMsgHdr {
+                nlmsg_len: 0,
+                nlmsg_type: RTM_GETTFILTER,
+                nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
+                nlmsg_seq: seq,
+                nlmsg_pid: 0,
             };
-            events.extend(parsed);
-            if done {
-                break;
+            let tc = TcMsg {
+                tcm_family: 0,
+                tcm__pad1: 0,
+                tcm__pad2: 0,
+                tcm_ifindex: ifindex,
+                tcm_handle: 0,
+                tcm_parent: TC_H_MIN_INGRESS,
+                tcm_info: 0,
+            };
+            append_nlmsghdr_and_tcmsg(&mut msg, hdr, tc);
+            let total_len = msg.len() as u32;
+            msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+            let n = unsafe { send(self.fd, msg.as_ptr() as *const c_void, msg.len(), 0) };
+            if n < 0 {
+                return Err(format!("send RTM_GETTFILTER failed: {}", std::io::Error::last_os_error()));
             }
+            let mut events = Vec::new();
+            let mut dump_intr = false;
+            loop {
+                let n = self
+                    .recv_datagram(&mut buf, 0)
+                    .map_err(|e| format!("recv RTM_GETTFILTER failed: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                let batch = match parse_netlink_buffer_internal(
+                    &buf[..n],
+                    Some(seq),
+                    &mut self.ifindex_to_name,
+                    &mut self.table_to_vrf,
+                    true,
+                ) {
+                    Ok(b) => b,
+                    Err(_) => break,
+                };
+                events.extend(batch.events);
+                if batch.dump_intr {
+                    dump_intr = true;
+                }
+                if batch.done {
+                    break;
+                }
+            }
+            if dump_intr && attempt + 1 < MAX_DUMP_INTR_RETRIES {
+                continue;
+            }
+            return Ok(events);
         }
-        Ok(events)
+        Ok(Vec::new())
     }
 
-    pub fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<NetlinkEvent>, String> {
+    pub fn poll_events(&mut self, timeout_ms: i32) -> Result<PollOutcome, String> {
         let mut pfd = PollFd {
             fd: self.fd,
             events: 1, // POLLIN
@@ -643,25 +853,55 @@ impl NetlinkSocket {
         };
         let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
         if rc <= 0 {
-            return Ok(Vec::new());
+            return Ok(PollOutcome::default());
         }
-        let mut all = Vec::new();
+        let mut out = PollOutcome::default();
         let mut buf = vec![0u8; 65536];
         let mut flags = 0;
-        loop {
-            let n = unsafe { recv(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), flags) };
-            if n <= 0 {
-                break;
-            }
+        while out.events.len() < MAX_EVENTS_PER_POLL {
+            let n = match self.recv_datagram(&mut buf, flags) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    if err.raw_os_error() == Some(ENOBUFS) {
+                        out.overflowed = true;
+                        break;
+                    }
+                    break;
+                }
+            };
             let (parsed, _) = parse_netlink_buffer(
-                &buf[..n as usize],
+                &buf[..n],
                 &mut self.ifindex_to_name,
                 &mut self.table_to_vrf,
             )?;
-            all.extend(parsed);
+            out.events.extend(parsed);
             flags = MSG_DONTWAIT;
         }
-        Ok(all)
+        Ok(out)
+    }
+
+    pub fn drain_pending(&mut self) -> bool {
+        let mut buf = vec![0u8; 65536];
+        let mut overflowed = false;
+        loop {
+            let n = unsafe { recv(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), MSG_DONTWAIT) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ENOBUFS) {
+                    overflowed = true;
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        overflowed
     }
 
     fn next_seq(&mut self) -> u32 {
@@ -754,7 +994,7 @@ fn iter_attrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
         if len < 4 || len > buf.len() {
             break;
         }
-        out.push((rta.rta_type & 0x7fff, &buf[4..len]));
+        out.push((rta.rta_type & NLA_TYPE_MASK, &buf[4..len]));
         let step = align4(len);
         if step >= buf.len() {
             break;
@@ -762,6 +1002,44 @@ fn iter_attrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
         buf = &buf[step..];
     }
     out
+}
+
+pub fn build_bridge_link_dump_req(seq: u32) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(48);
+    let hdr = NlMsgHdr {
+        nlmsg_len: 0,
+        nlmsg_type: RTM_GETLINK,
+        nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
+        nlmsg_seq: seq,
+        nlmsg_pid: 0,
+    };
+    let ifi = IfInfoMsg {
+        ifi_family: AF_BRIDGE,
+        ifi_pad: 0,
+        ifi_type: 0,
+        ifi_index: 0,
+        ifi_flags: 0,
+        ifi_change: 0,
+    };
+    msg.extend_from_slice(&hdr.nlmsg_len.to_ne_bytes());
+    msg.extend_from_slice(&hdr.nlmsg_type.to_ne_bytes());
+    msg.extend_from_slice(&hdr.nlmsg_flags.to_ne_bytes());
+    msg.extend_from_slice(&hdr.nlmsg_seq.to_ne_bytes());
+    msg.extend_from_slice(&hdr.nlmsg_pid.to_ne_bytes());
+    msg.push(ifi.ifi_family);
+    msg.push(ifi.ifi_pad);
+    msg.extend_from_slice(&ifi.ifi_type.to_ne_bytes());
+    msg.extend_from_slice(&ifi.ifi_index.to_ne_bytes());
+    msg.extend_from_slice(&ifi.ifi_flags.to_ne_bytes());
+    msg.extend_from_slice(&ifi.ifi_change.to_ne_bytes());
+    append_nla(
+        &mut msg,
+        IFLA_EXT_MASK,
+        &RTEXT_FILTER_BRVLAN_COMPRESSED.to_ne_bytes(),
+    );
+    let total_len = msg.len() as u32;
+    msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    msg
 }
 
 fn parse_cstr(bytes: &[u8]) -> String {
@@ -795,18 +1073,69 @@ fn parse_ip(family: u8, bytes: &[u8]) -> Option<IpAddr> {
     }
 }
 
+struct ParsedNetlinkBatch {
+    events: Vec<NetlinkEvent>,
+    pending_links: Vec<(usize, Option<i32>, Option<i32>)>,
+    done: bool,
+    dump_intr: bool,
+}
+
+fn resolve_pending_link_refs(
+    events: &mut [NetlinkEvent],
+    pending_links: &[(usize, Option<i32>, Option<i32>)],
+    ifmap: &BTreeMap<i32, String>,
+) {
+    for &(ev_idx, link_idx, master_idx) in pending_links {
+        if let Some(NetlinkEvent::NewLink(li)) = events.get_mut(ev_idx) {
+            if li.link_ifname.is_none() {
+                li.link_ifname = link_idx.and_then(|i| ifmap.get(&i).cloned());
+            }
+            if li.master_ifname.is_none() {
+                li.master_ifname = master_idx.and_then(|i| ifmap.get(&i).cloned());
+            }
+        }
+    }
+}
+
 pub fn parse_netlink_buffer(
-    mut buf: &[u8],
+    buf: &[u8],
     ifmap: &mut BTreeMap<i32, String>,
     vrfmap: &mut BTreeMap<u32, String>,
 ) -> Result<(Vec<NetlinkEvent>, bool), String> {
+    let mut batch = parse_netlink_buffer_internal(buf, None, ifmap, vrfmap, true)?;
+    resolve_pending_link_refs(&mut batch.events, &batch.pending_links, ifmap);
+    Ok((batch.events, batch.done))
+}
+
+fn parse_netlink_buffer_internal(
+    mut buf: &[u8],
+    expected_seq: Option<u32>,
+    ifmap: &mut BTreeMap<i32, String>,
+    vrfmap: &mut BTreeMap<u32, String>,
+    resolve_inline: bool,
+) -> Result<ParsedNetlinkBatch, String> {
     let mut events = Vec::new();
+    let mut pending_links = Vec::new();
     let mut done = false;
+    let mut dump_intr = false;
 
     while let Some(hdr) = read_struct::<NlMsgHdr>(buf) {
         let msg_len = hdr.nlmsg_len as usize;
         if msg_len < std::mem::size_of::<NlMsgHdr>() || msg_len > buf.len() {
             break;
+        }
+        if let Some(seq) = expected_seq
+            && hdr.nlmsg_seq != seq
+        {
+            let step = align4(msg_len);
+            if step >= buf.len() {
+                break;
+            }
+            buf = &buf[step..];
+            continue;
+        }
+        if (hdr.nlmsg_flags & NLM_F_DUMP_INTR) != 0 {
+            dump_intr = true;
         }
         let payload = &buf[std::mem::size_of::<NlMsgHdr>()..msg_len];
         match hdr.nlmsg_type {
@@ -823,7 +1152,19 @@ pub fn parse_netlink_buffer(
                 }
             }
             RTM_NEWLINK | RTM_DELLINK => {
-                parse_link_msg(hdr.nlmsg_type == RTM_DELLINK, payload, ifmap, vrfmap, &mut events);
+                parse_link_msg(
+                    hdr.nlmsg_type == RTM_DELLINK,
+                    payload,
+                    ifmap,
+                    vrfmap,
+                    &mut events,
+                    &mut pending_links,
+                );
+            }
+            RTM_NEWVLAN | RTM_DELVLAN => {
+                if let Some(ev) = parse_brvlan_msg(hdr.nlmsg_type == RTM_DELVLAN, payload, ifmap) {
+                    events.push(ev);
+                }
             }
             RTM_NEWADDR | RTM_DELADDR => {
                 if let Some(ev) = parse_addr_msg(hdr.nlmsg_type == RTM_DELADDR, payload, ifmap) {
@@ -852,7 +1193,9 @@ pub fn parse_netlink_buffer(
             }
             RTM_DELQDISC => {
                 if let Some(tc) = read_struct::<TcMsg>(payload) {
-                    if tc.tcm_ifindex > 0 {
+                    if tc.tcm_ifindex > 0
+                        && (tc.tcm_parent == TC_H_CLSACT || tc.tcm_handle == TC_H_CLSACT_HANDLE)
+                    {
                         events.push(NetlinkEvent::TcFlowerDel {
                             ifindex: tc.tcm_ifindex,
                             chain: TC_ACL_CHAIN,
@@ -878,7 +1221,72 @@ pub fn parse_netlink_buffer(
         }
         buf = &buf[step..];
     }
-    Ok((events, done))
+    if resolve_inline {
+        resolve_pending_link_refs(&mut events, &pending_links, ifmap);
+        pending_links.clear();
+    }
+    Ok(ParsedNetlinkBatch {
+        events,
+        pending_links,
+        done,
+        dump_intr,
+    })
+}
+
+fn parse_brvlan_msg(
+    is_del: bool,
+    payload: &[u8],
+    ifmap: &BTreeMap<i32, String>,
+) -> Option<NetlinkEvent> {
+    let bvm = read_struct::<BrVlanMsg>(payload)?;
+    let ifname = ifmap.get(&(bvm.ifindex as i32))?.clone();
+    let mut vlans = Vec::new();
+    let mut untagged_vlans = Vec::new();
+    let mut pvid = None;
+    for (t, v) in iter_attrs(&payload[std::mem::size_of::<BrVlanMsg>()..]) {
+        if t != BRIDGE_VLANDB_ENTRY {
+            continue;
+        }
+        let mut entry_flags = 0u16;
+        let mut start_vid: Option<u16> = None;
+        let mut end_vid: Option<u16> = None;
+        for (et, ev) in iter_attrs(v) {
+            if et == BRIDGE_VLANDB_ENTRY_INFO && ev.len() >= 4 {
+                entry_flags = u16::from_ne_bytes([ev[0], ev[1]]);
+                start_vid = Some(u16::from_ne_bytes([ev[2], ev[3]]));
+            } else if et == BRIDGE_VLANDB_ENTRY_RANGE && ev.len() >= 2 {
+                end_vid = Some(u16::from_ne_bytes([ev[0], ev[1]]));
+            }
+        }
+        let Some(sv) = start_vid else {
+            continue;
+        };
+        let ev_end = end_vid.unwrap_or(sv).max(sv);
+        for raw_vid in sv..=ev_end {
+            if let Ok(bvid) = BridgeVid::try_new(raw_vid) {
+                vlans.push(bvid);
+                if (entry_flags & BRIDGE_VLAN_INFO_PVID) != 0 {
+                    pvid = Some(bvid);
+                }
+                if (entry_flags & BRIDGE_VLAN_INFO_UNTAGGED) != 0 {
+                    untagged_vlans.push(bvid);
+                }
+            }
+        }
+    }
+    if vlans.is_empty() {
+        return None;
+    }
+    if is_del {
+        Some(NetlinkEvent::BridgeVlanDel { ifname, vids: vlans })
+    } else {
+        Some(NetlinkEvent::BridgeVlan(BridgeVlanInfo {
+            ifname,
+            vlans,
+            untagged_vlans,
+            pvid,
+        }))
+    }
 }
 
 fn parse_tc_chain_attr(payload: &[u8]) -> u32 {
@@ -895,7 +1303,7 @@ fn parse_tc_chain_attr(payload: &[u8]) -> u32 {
 
 fn parse_tfilter_del(payload: &[u8]) -> Option<NetlinkEvent> {
     let tc = read_struct::<TcMsg>(payload)?;
-    if tc.tcm_ifindex <= 0 {
+    if tc.tcm_ifindex <= 0 || tc.tcm_parent != TC_H_MIN_INGRESS {
         return None;
     }
     let chain = parse_tc_chain_attr(payload);
@@ -1085,6 +1493,8 @@ fn parse_tfilter_add(payload: &[u8]) -> Option<NetlinkEvent> {
                                         TC_ACT_SHOT => action = Some(TcFlowerAction::Drop),
                                         other => unsupported_attrs.push(format!("gact_action={}", other)),
                                     }
+                                } else if gt == TCA_GACT_PROB {
+                                    unsupported_attrs.push("gact_prob".to_string());
                                 }
                             }
                         } else {
@@ -1096,6 +1506,12 @@ fn parse_tfilter_add(payload: &[u8]) -> Option<NetlinkEvent> {
                 }
                 if act_count != 1 {
                     unsupported_attrs.push(format!("action_count={}", act_count));
+                }
+            }
+            TCA_FLOWER_FLAGS if v.len() >= 4 => {
+                let flags = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
+                if (flags & TCA_CLS_FLAGS_SKIP_HW) != 0 {
+                    return None;
                 }
             }
             TCA_FLOWER_FLAGS | TCA_FLOWER_IN_HW_COUNT => {}
@@ -1188,6 +1604,7 @@ fn parse_link_msg(
     ifmap: &mut BTreeMap<i32, String>,
     vrfmap: &mut BTreeMap<u32, String>,
     out: &mut Vec<NetlinkEvent>,
+    pending_links: &mut Vec<(usize, Option<i32>, Option<i32>)>,
 ) {
     let Some(ifi) = read_struct::<IfInfoMsg>(payload) else {
         return;
@@ -1307,9 +1724,9 @@ fn parse_link_msg(
     for (t, v) in attrs {
         match t {
             IFLA_IFNAME => ifname = parse_cstr(v),
-            IFLA_ADDRESS if v.len() >= 6 => {
+            IFLA_ADDRESS if v.len() == 6 => {
                 let mut raw = [0u8; 6];
-                raw.copy_from_slice(&v[..6]);
+                raw.copy_from_slice(v);
                 mac = UnicastMac::try_new(raw).ok();
             }
             IFLA_MTU => {
@@ -1338,19 +1755,32 @@ fn parse_link_msg(
                     }
                 }
                 kind = match kind_str.as_str() {
+                    "" => kind,
                     "bridge" => LinkKind::Bridge,
                     "dummy" => LinkKind::Dummy,
                     "vlan" => LinkKind::Vlan,
                     "vrf" => LinkKind::Vrf,
-                    _ => kind,
+                    "bond" | "team" => LinkKind::Bond,
+                    other => LinkKind::Other(other.to_string()),
                 };
                 if let Some(db) = data_bytes {
+                    let mut vlan_proto = ETH_P_8021Q;
                     for (dt, dv) in iter_attrs(db) {
                         if kind == LinkKind::Vlan && dt == IFLA_VLAN_ID {
                             vlan_id = parse_u16_ne(dv).and_then(|v| ExternalVid::try_new(v).ok());
+                        } else if kind == LinkKind::Vlan && dt == IFLA_VLAN_PROTOCOL && dv.len() >= 2 {
+                            vlan_proto = u16::from_be_bytes([dv[0], dv[1]]);
                         } else if kind == LinkKind::Vrf && dt == IFLA_VRF_TABLE {
                             vrf_table = parse_u32_ne(dv);
                         }
+                    }
+                    if kind == LinkKind::Vlan && vlan_proto != ETH_P_8021Q {
+                        eprintln!(
+                            "WARN: ignoring non-802.1Q VLAN link '{}' (protocol={:#06x})",
+                            ifname, vlan_proto
+                        );
+                        kind = LinkKind::Other(format!("vlan-{:#06x}", vlan_proto));
+                        vlan_id = None;
                     }
                 }
             }
@@ -1365,6 +1795,11 @@ fn parse_link_msg(
             ifmap.remove(&ifi.ifi_index);
             ifname
         };
+        if let Some(tbl) = vrf_table {
+            vrfmap.remove(&tbl);
+        } else if !name.is_empty() {
+            vrfmap.retain(|_, v| v != &name);
+        }
         out.push(NetlinkEvent::DelLink {
             ifindex: ifi.ifi_index,
             ifname: name,
@@ -1383,6 +1818,7 @@ fn parse_link_msg(
     let link_ifname = link_idx.and_then(|i| ifmap.get(&i).cloned());
     let master_ifname = master_idx.and_then(|i| ifmap.get(&i).cloned());
 
+    let ev_idx = out.len();
     out.push(NetlinkEvent::NewLink(LinkInfo {
         ifindex: ifi.ifi_index,
         ifname,
@@ -1395,6 +1831,11 @@ fn parse_link_msg(
         vlan_id,
         vrf_table,
     }));
+    if (link_idx.is_some() && matches!(out.last(), Some(NetlinkEvent::NewLink(li)) if li.link_ifname.is_none()))
+        || (master_idx.is_some() && matches!(out.last(), Some(NetlinkEvent::NewLink(li)) if li.master_ifname.is_none()))
+    {
+        pending_links.push((ev_idx, link_idx, master_idx));
+    }
 }
 
 fn parse_addr_msg(
@@ -1406,17 +1847,29 @@ fn parse_addr_msg(
     let attrs = iter_attrs(&payload[std::mem::size_of::<IfAddrMsg>()..]);
     let mut addr = None;
     let mut label = None;
+    let mut flags = ifa.ifa_flags as u32;
     for (t, v) in attrs {
         match t {
             IFA_LOCAL => addr = parse_ip(ifa.ifa_family, v),
             IFA_ADDRESS if addr.is_none() => addr = parse_ip(ifa.ifa_family, v),
             IFA_LABEL => label = Some(parse_cstr(v)),
+            IFA_FLAGS => {
+                if let Some(f) = parse_u32_ne(v) {
+                    flags |= f;
+                }
+            }
             _ => {}
         }
     }
     let addr = addr?;
-    let ifname = label
-        .or_else(|| ifmap.get(&(ifa.ifa_index as i32)).cloned())
+    // Prefer canonical interface name from ifindex over IFA_LABEL so labelled secondary IPv4
+    // aliases (such as swp32:0) resolve to the parent interface rather than an unknown name.
+    let ifname = ifmap
+        .get(&(ifa.ifa_index as i32))
+        .cloned()
+        .or_else(|| {
+            label.map(|l| l.split(':').next().unwrap_or(&l).to_string())
+        })
         .unwrap_or_else(|| format!("if{}", ifa.ifa_index));
     let scope = match ifa.ifa_scope {
         0 => "global",
@@ -1432,11 +1885,16 @@ fn parse_addr_msg(
         prefix_len: ifa.ifa_prefixlen,
         scope,
     };
-    Some(if is_del {
-        NetlinkEvent::DelAddr(info)
-    } else {
-        NetlinkEvent::NewAddr(info)
-    })
+    if is_del {
+        return Some(NetlinkEvent::DelAddr(info));
+    }
+    if (flags & IFA_F_DADFAILED) != 0 {
+        return Some(NetlinkEvent::DelAddr(info));
+    }
+    if (flags & IFA_F_TENTATIVE) != 0 && (flags & IFA_F_OPTIMISTIC) == 0 {
+        return None;
+    }
+    Some(NetlinkEvent::NewAddr(info))
 }
 
 fn parse_neigh_msg(
@@ -1445,25 +1903,50 @@ fn parse_neigh_msg(
     ifmap: &BTreeMap<i32, String>,
 ) -> Option<NetlinkEvent> {
     let ndm = read_struct::<NdMsg>(payload)?;
+    if (ndm.ndm_flags & NTF_PROXY) != 0 {
+        return None;
+    }
     let attrs = iter_attrs(&payload[std::mem::size_of::<NdMsg>()..]);
     let mut dst = None;
     let mut lladdr = None;
+    let mut nda_vlan: Option<BridgeVid> = None;
     for (t, v) in attrs {
         match t {
             NDA_DST => dst = parse_ip(ndm.ndm_family, v),
-            NDA_LLADDR if v.len() >= 6 => {
+            NDA_LLADDR if v.len() == 6 => {
                 let mut m = [0u8; 6];
-                m.copy_from_slice(&v[..6]);
+                m.copy_from_slice(v);
                 lladdr = UnicastMac::try_new(m).ok();
+            }
+            NDA_VLAN => {
+                nda_vlan = parse_u16_ne(v).and_then(|vid| BridgeVid::try_new(vid).ok());
             }
             _ => {}
         }
     }
-    let dst = dst?;
     let dev = ifmap
         .get(&ndm.ndm_ifindex)
         .cloned()
         .unwrap_or_else(|| format!("if{}", ndm.ndm_ifindex));
+    if ndm.ndm_family == AF_BRIDGE {
+        let mac = lladdr?;
+        return Some(if is_del {
+            NetlinkEvent::BridgeFdbDel {
+                dev,
+                mac,
+                vid: nda_vlan,
+            }
+        } else {
+            NetlinkEvent::BridgeFdbAdd {
+                dev,
+                mac,
+                vid: nda_vlan,
+                is_extern_learn: (ndm.ndm_flags & NTF_EXT_LEARNED) != 0,
+                is_sticky: (ndm.ndm_flags & NTF_STICKY) != 0,
+            }
+        });
+    }
+    let dst = dst?;
     if is_del {
         return Some(NetlinkEvent::DelNeigh { dev, dst });
     }
@@ -1472,8 +1955,8 @@ fn parse_neigh_msg(
         dev,
         dst,
         lladdr,
-        is_permanent: (ndm.ndm_state & 0x80) != 0, // NUD_PERMANENT
-        is_failed: (ndm.ndm_state & 0x20) != 0,    // NUD_FAILED
+        is_permanent: (ndm.ndm_state & NUD_PERMANENT) != 0,
+        is_failed: (ndm.ndm_state & (NUD_FAILED | NUD_INCOMPLETE)) != 0,
     }))
 }
 
@@ -1481,8 +1964,12 @@ fn parse_via_attr(v: &[u8]) -> Option<IpAddr> {
     if v.len() < 2 {
         return None;
     }
-    let family = u16::from_ne_bytes([v[0], v[1]]) as u8;
-    parse_ip(family, &v[2..])
+    let family = u16::from_ne_bytes([v[0], v[1]]);
+    match family {
+        f if f == AF_INET as u16 => parse_ip(AF_INET, &v[2..]),
+        f if f == AF_INET6 as u16 => parse_ip(AF_INET6, &v[2..]),
+        _ => None,
+    }
 }
 
 fn parse_nexthop_msg(
@@ -1494,6 +1981,8 @@ fn parse_nexthop_msg(
     let attrs = iter_attrs(&payload[std::mem::size_of::<NhMsg>()..]);
     let mut id: Option<u32> = None;
     let mut blackhole = false;
+    let mut is_fdb = false;
+    let mut group_type: u16 = 0;
     let mut oif: Option<i32> = None;
     let mut gateway: Option<IpAddr> = None;
     let mut group: Vec<NexthopGroupMember> = Vec::new();
@@ -1502,6 +1991,12 @@ fn parse_nexthop_msg(
         match t {
             NHA_ID => id = parse_u32_ne(v),
             NHA_BLACKHOLE => blackhole = true,
+            NHA_FDB => is_fdb = true,
+            NHA_GROUP_TYPE => {
+                if let Some(gt) = parse_u16_ne(v) {
+                    group_type = gt;
+                }
+            }
             NHA_OIF => {
                 if let Some(idx) = parse_u32_ne(v) {
                     oif = Some(idx as i32);
@@ -1527,7 +2022,7 @@ fn parse_nexthop_msg(
                     {
                         group.push(NexthopGroupMember {
                             id: member_id,
-                            weight: raw.weight.saturating_add(1),
+                            weight: (raw.weight as u16) + 1,
                         });
                     }
                     g = &g[sz..];
@@ -1537,9 +2032,18 @@ fn parse_nexthop_msg(
         }
     }
 
+    if is_fdb {
+        return None;
+    }
     let id = NexthopId::try_new(id?).ok()?;
     if is_del {
         return Some(NetlinkEvent::DelNexthop { id });
+    }
+    if group_type == NEXTHOP_GRP_TYPE_RES {
+        eprintln!(
+            "WARN: nexthop group {} uses resilient hashing (NHA_GROUP_TYPE=RES); offloading as standard ECMP",
+            id.as_u32()
+        );
     }
     let spec = if blackhole {
         NexthopSpec::Blackhole
@@ -1550,7 +2054,11 @@ fn parse_nexthop_msg(
             .get(&idx)
             .cloned()
             .unwrap_or_else(|| format!("if{}", idx));
-        NexthopSpec::Single { dev, gateway }
+        NexthopSpec::Single {
+            dev,
+            gateway,
+            dead_or_linkdown: (nhm.nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN)) != 0,
+        }
     } else {
         return None;
     };
@@ -1564,12 +2072,23 @@ fn parse_route_msg(
     vrfmap: &BTreeMap<u32, String>,
 ) -> Option<NetlinkEvent> {
     let rtm = read_struct::<RtMsg>(payload)?;
+    if (rtm.rtm_flags & RTM_F_CLONED) != 0 {
+        return None;
+    }
+    if rtm.rtm_src_len != 0 {
+        eprintln!(
+            "WARN: ignoring source-specific route (family={} dst_len={} src_len={})",
+            rtm.rtm_family, rtm.rtm_dst_len, rtm.rtm_src_len
+        );
+        return None;
+    }
     let attrs = iter_attrs(&payload[std::mem::size_of::<RtMsg>()..]);
     let mut table_id = rtm.rtm_table as u32;
     let mut dst = None;
     let mut gateway = None;
     let mut oif: Option<i32> = None;
     let mut nh_id: Option<u32> = None;
+    let mut metric: Option<u32> = None;
     let mut nexthops = Vec::new();
 
     for (t, v) in attrs {
@@ -1578,6 +2097,9 @@ fn parse_route_msg(
                 if let Some(tid) = parse_u32_ne(v) {
                     table_id = tid;
                 }
+            }
+            RTA_PRIORITY => {
+                metric = parse_u32_ne(v);
             }
             RTA_DST => dst = parse_ip(rtm.rtm_family, v),
             RTA_GATEWAY => gateway = parse_ip(rtm.rtm_family, v),
@@ -1617,7 +2139,10 @@ fn parse_route_msg(
                     nexthops.push(MultipathBranch {
                         dev,
                         gateway: nh_gw,
-                        weight: rtnh.rtnh_hops.saturating_add(1),
+                        weight: (rtnh.rtnh_hops as u16) + 1,
+                        dead_or_linkdown: ((rtnh.rtnh_flags as u32)
+                            & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
+                            != 0,
                     });
                     let step = align4(len);
                     if step >= mp.len() {
@@ -1633,7 +2158,7 @@ fn parse_route_msg(
     let table = match table_id {
         254 => "main".to_string(),
         255 => "local".to_string(),
-        253 => "default".to_string(),
+        253 => "table253".to_string(),
         id => vrfmap
             .get(&id)
             .cloned()
@@ -1641,10 +2166,18 @@ fn parse_route_msg(
     };
     let prefix = RoutePrefix::from_netlink(rtm.rtm_family == AF_INET6, dst, rtm.rtm_dst_len).ok()?;
     if is_del {
-        if matches!(rtm.rtm_type, RTN_LOCAL | RTN_BROADCAST | RTN_ANYCAST) {
+        if matches!(
+            rtm.rtm_type,
+            RTN_LOCAL | RTN_BROADCAST | RTN_ANYCAST | RTN_MULTICAST | RTN_THROW
+        ) {
             return None;
         }
-        return Some(NetlinkEvent::DelRoute { table, prefix });
+        return Some(NetlinkEvent::DelRoute {
+            table,
+            prefix,
+            metric,
+            protocol: Some(format!("{}", rtm.rtm_protocol)),
+        });
     }
 
     let dev = oif.and_then(|i| ifmap.get(&i).cloned());
@@ -1652,8 +2185,10 @@ fn parse_route_msg(
         RTN_LOCAL => RouteAction::Local,
         RTN_BROADCAST => RouteAction::Broadcast,
         RTN_ANYCAST => RouteAction::Anycast,
+        RTN_MULTICAST | RTN_THROW => return None,
         RTN_BLACKHOLE => RouteAction::Blackhole,
         RTN_UNREACHABLE => RouteAction::Unreachable,
+        RTN_PROHIBIT => RouteAction::Prohibit,
         _ => {
             if let Some(id) = nh_id.and_then(|raw| NexthopId::try_new(raw).ok()) {
                 RouteAction::NexthopRef(id)
@@ -1674,6 +2209,7 @@ fn parse_route_msg(
         prefix,
         action,
         protocol: format!("{}", rtm.rtm_protocol),
+        metric: metric.unwrap_or(0),
     }))
 }
 
@@ -2107,6 +2643,7 @@ mod tests {
                     NexthopSpec::Single {
                         dev: "swp32.100".to_string(),
                         gateway: Some(IpAddr::V6(peer_fe80)),
+                        dead_or_linkdown: false,
                     }
                 );
             }
@@ -2269,15 +2806,16 @@ mod tests {
         let mut ifmap = BTreeMap::new();
         let mut vrfmap = BTreeMap::new();
 
-        let make_tc_body = |ifindex: i32| {
+        let make_tc_body = |ifindex: i32, parent: u32| {
             let mut body = vec![0u8; std::mem::size_of::<TcMsg>()];
             body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+            body[12..16].copy_from_slice(&parent.to_ne_bytes());
             body
         };
 
-        let msg1 = wrap_nlmsg(RTM_DELQDISC, &make_tc_body(42));
-        let msg2 = wrap_nlmsg(RTM_DELTFILTER, &make_tc_body(87));
-        let msg3 = wrap_nlmsg(RTM_DELQDISC, &make_tc_body(0));
+        let msg1 = wrap_nlmsg(RTM_DELQDISC, &make_tc_body(42, TC_H_CLSACT));
+        let msg2 = wrap_nlmsg(RTM_DELTFILTER, &make_tc_body(87, TC_H_MIN_INGRESS));
+        let msg3 = wrap_nlmsg(RTM_DELQDISC, &make_tc_body(0, TC_H_CLSACT));
 
         let mut combined = Vec::new();
         combined.extend_from_slice(&msg1);
@@ -2362,6 +2900,7 @@ mod tests {
         assert_eq!(tc.tcm_info, (10u32 << 16) | (ETH_P_8021Q.to_be() as u32));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn open_command_creates_reusable_netlink_socket() {
         let mut sock = NetlinkSocket::open_command().expect("open_command should succeed");
@@ -2426,6 +2965,7 @@ mod tests {
         // 4. RTM_DELTFILTER chain 0 pref 100 (goto jump deletion) -> ignored, no TcChanged
         let mut del_c0_p100 = vec![0u8; std::mem::size_of::<TcMsg>()];
         del_c0_p100[4..8].copy_from_slice(&55i32.to_ne_bytes());
+        del_c0_p100[12..16].copy_from_slice(&TC_H_MIN_INGRESS.to_ne_bytes());
         del_c0_p100[16..20].copy_from_slice(&(100u32 << 16).to_ne_bytes());
 
         let mut combined = Vec::new();
@@ -2503,9 +3043,24 @@ mod tests {
         let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            NetlinkEvent::DelRoute { table, prefix } => {
+            NetlinkEvent::DelRoute {
+                table,
+                prefix,
+                metric,
+                protocol,
+            } => {
                 assert_eq!(table, "internet");
-                assert_eq!(*prefix, RoutePrefix::from_netlink(false, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 32))), 30).unwrap());
+                assert_eq!(
+                    *prefix,
+                    RoutePrefix::from_netlink(
+                        false,
+                        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 32))),
+                        30
+                    )
+                    .unwrap()
+                );
+                assert_eq!(*metric, None);
+                assert_eq!(protocol.as_deref(), Some("2"));
             }
             other => panic!("expected single unicast DelRoute, got {:?}", other),
         }
@@ -2603,9 +3158,9 @@ mod tests {
             std::slice::from_raw_parts(&ifi3 as *const IfInfoMsg as *const u8, std::mem::size_of::<IfInfoMsg>())
         };
         body3.extend_from_slice(ifi3_bytes);
-        append_nla(&mut body3, IFLA_IFNAME, b"dummy0 ");
+        append_nla(&mut body3, IFLA_IFNAME, b"dummy0\0");
         let mut linfo = Vec::new();
-        append_nla(&mut linfo, IFLA_INFO_KIND, b"dummy ");
+        append_nla(&mut linfo, IFLA_INFO_KIND, b"dummy\0");
         append_nla(&mut body3, IFLA_LINKINFO | NLA_F_NESTED, &linfo);
         let buf3 = wrap_nlmsg(RTM_NEWLINK, &body3);
         let (evs3, _) = parse_netlink_buffer(&buf3, &mut ifmap, &mut vrfmap).unwrap();
@@ -2617,5 +3172,696 @@ mod tests {
             }
             other => panic!("expected NewLink dummy0, got {:?}", other),
         }
+    }
+
+    fn wrap_nlmsg_full(nlmsg_type: u16, nlmsg_flags: u16, nlmsg_seq: u32, body: &[u8]) -> Vec<u8> {
+        let total = (16 + body.len()) as u32;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&total.to_ne_bytes());
+        msg.extend_from_slice(&nlmsg_type.to_ne_bytes());
+        msg.extend_from_slice(&nlmsg_flags.to_ne_bytes());
+        msg.extend_from_slice(&nlmsg_seq.to_ne_bytes());
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    #[test]
+    fn builds_bridge_link_dump_req_with_af_bridge_and_ext_mask() {
+        let msg = build_bridge_link_dump_req(99);
+        assert_eq!(msg.len() % 4, 0);
+
+        let hdr = read_struct::<NlMsgHdr>(&msg).unwrap();
+        assert_eq!(hdr.nlmsg_len as usize, msg.len());
+        assert_eq!(hdr.nlmsg_type, RTM_GETLINK);
+        assert_eq!(hdr.nlmsg_flags, NLM_F_REQUEST | NLM_F_DUMP);
+        assert_eq!(hdr.nlmsg_seq, 99);
+
+        let ifi_off = std::mem::size_of::<NlMsgHdr>();
+        let ifi = read_struct::<IfInfoMsg>(&msg[ifi_off..]).unwrap();
+        assert_eq!(ifi.ifi_family, AF_BRIDGE);
+        assert_eq!(ifi.ifi_index, 0);
+
+        let attrs = iter_attrs(&msg[ifi_off + std::mem::size_of::<IfInfoMsg>()..]);
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].0, IFLA_EXT_MASK);
+        assert_eq!(
+            parse_u32_ne(attrs[0].1),
+            Some(RTEXT_FILTER_BRVLAN_COMPRESSED)
+        );
+    }
+
+    #[test]
+    fn resolves_forward_ifla_master_and_ifla_link_references_across_batches() {
+        let make_link = |ifindex: i32,
+                         name: &str,
+                         link: Option<u32>,
+                         master: Option<u32>,
+                         kind: Option<&str>,
+                         vrf_table: Option<u32>| {
+            let mut body = vec![0u8; std::mem::size_of::<IfInfoMsg>()];
+            body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+            push_attr(&mut body, IFLA_IFNAME, format!("{}\0", name).as_bytes());
+            if let Some(l) = link {
+                push_attr(&mut body, IFLA_LINK, &l.to_ne_bytes());
+            }
+            if let Some(m) = master {
+                push_attr(&mut body, IFLA_MASTER, &m.to_ne_bytes());
+            }
+            if let Some(k) = kind {
+                let mut linfo = Vec::new();
+                push_attr(&mut linfo, IFLA_INFO_KIND, format!("{}\0", k).as_bytes());
+                if let Some(tbl) = vrf_table {
+                    let mut idata = Vec::new();
+                    push_attr(&mut idata, IFLA_VRF_TABLE, &tbl.to_ne_bytes());
+                    push_attr(&mut linfo, IFLA_INFO_DATA | NLA_F_NESTED, &idata);
+                }
+                push_attr(&mut body, IFLA_LINKINFO | NLA_F_NESTED, &linfo);
+            }
+            wrap_nlmsg_full(RTM_NEWLINK, NLM_F_MULTI, 7, &body)
+        };
+
+        // Batch 1 arrives with lower ifindexes referencing higher-ifindex bridge/VRF/parent links.
+        let mut batch1_buf = Vec::new();
+        batch1_buf.extend_from_slice(&make_link(3, "swp1", None, Some(50), None, None));
+        batch1_buf.extend_from_slice(&make_link(4, "swp2.100", Some(70), Some(60), Some("vlan"), None));
+
+        // Batch 2 delivers the referenced master/parent links + NLMSG_DONE.
+        let mut batch2_buf = Vec::new();
+        batch2_buf.extend_from_slice(&make_link(50, "br-lan", None, None, Some("bridge"), None));
+        batch2_buf.extend_from_slice(&make_link(60, "internet", None, None, Some("vrf"), Some(1001)));
+        batch2_buf.extend_from_slice(&make_link(70, "swp2", None, None, None, None));
+        // Wrong sequence number must be ignored when expected_seq is checked.
+        batch2_buf.extend_from_slice(&wrap_nlmsg_full(RTM_NEWLINK, NLM_F_MULTI, 999, &vec![0u8; 16]));
+        batch2_buf.extend_from_slice(&wrap_nlmsg_full(NLMSG_DONE, NLM_F_DUMP_INTR, 7, &[0, 0, 0, 0]));
+
+        let mut ifmap = BTreeMap::new();
+        let mut vrfmap = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut pending = Vec::new();
+
+        let b1 = parse_netlink_buffer_internal(&batch1_buf, Some(7), &mut ifmap, &mut vrfmap, false).unwrap();
+        assert!(!b1.done);
+        assert!(!b1.dump_intr);
+        let base1 = events.len();
+        for (rel, l, m) in b1.pending_links {
+            pending.push((base1 + rel, l, m));
+        }
+        events.extend(b1.events);
+
+        let b2 = parse_netlink_buffer_internal(&batch2_buf, Some(7), &mut ifmap, &mut vrfmap, false).unwrap();
+        assert!(b2.done);
+        assert!(b2.dump_intr);
+        let base2 = events.len();
+        for (rel, l, m) in b2.pending_links {
+            pending.push((base2 + rel, l, m));
+        }
+        events.extend(b2.events);
+
+        resolve_pending_link_refs(&mut events, &pending, &ifmap);
+
+        assert_eq!(events.len(), 5);
+        match &events[0] {
+            NetlinkEvent::NewLink(li) => {
+                assert_eq!(li.ifname, "swp1");
+                assert_eq!(li.master_ifname.as_deref(), Some("br-lan"));
+                assert_eq!(li.link_ifname, None);
+            }
+            other => panic!("expected swp1 NewLink, got {:?}", other),
+        }
+        match &events[1] {
+            NetlinkEvent::NewLink(li) => {
+                assert_eq!(li.ifname, "swp2.100");
+                assert_eq!(li.link_ifname.as_deref(), Some("swp2"));
+                assert_eq!(li.master_ifname.as_deref(), Some("internet"));
+            }
+            other => panic!("expected swp2.100 NewLink, got {:?}", other),
+        }
+        assert_eq!(vrfmap.get(&1001).map(String::as_str), Some("internet"));
+
+        // Deleting VRF link removes it from vrfmap as well as ifmap.
+        let mut del_body = vec![0u8; std::mem::size_of::<IfInfoMsg>()];
+        del_body[4..8].copy_from_slice(&60i32.to_ne_bytes());
+        let del_msg = wrap_nlmsg(RTM_DELLINK, &del_body);
+        let (del_evs, _) = parse_netlink_buffer(&del_msg, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(
+            del_evs,
+            vec![NetlinkEvent::DelLink {
+                ifindex: 60,
+                ifname: "internet".to_string(),
+            }]
+        );
+        assert!(!vrfmap.contains_key(&1001));
+    }
+
+    #[test]
+    fn parses_route_priority_prohibit_and_skips_cloned_src_multicast_throw() {
+        let mut ifmap = BTreeMap::new();
+        ifmap.insert(10, "swp1".to_string());
+        let mut vrfmap = BTreeMap::new();
+        vrfmap.insert(1002, "internet".to_string());
+
+        let build_route = |msg_type: u16,
+                           rtm_type: u8,
+                           rtm_proto: u8,
+                           rtm_src_len: u8,
+                           rtm_flags: u32,
+                           dst: [u8; 4],
+                           priority: Option<u32>,
+                           oif: Option<u32>| {
+            let mut body = Vec::new();
+            let rtm = RtMsg {
+                rtm_family: AF_INET,
+                rtm_dst_len: 24,
+                rtm_src_len,
+                rtm_tos: 0,
+                rtm_table: 0,
+                rtm_protocol: rtm_proto,
+                rtm_scope: 0,
+                rtm_type,
+                rtm_flags,
+            };
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    &rtm as *const RtMsg as *const u8,
+                    std::mem::size_of::<RtMsg>(),
+                )
+            };
+            body.extend_from_slice(raw);
+            push_attr(&mut body, RTA_TABLE, &1002u32.to_ne_bytes());
+            push_attr(&mut body, RTA_DST, &dst);
+            if let Some(p) = priority {
+                push_attr(&mut body, RTA_PRIORITY, &p.to_ne_bytes());
+            }
+            if let Some(o) = oif {
+                push_attr(&mut body, RTA_OIF, &o.to_ne_bytes());
+            }
+            wrap_nlmsg(msg_type, &body)
+        };
+
+        let mut buf = Vec::new();
+        // 1. Valid NewRoute with RTA_PRIORITY=20, protocol=186 (BGP)
+        buf.extend_from_slice(&build_route(RTM_NEWROUTE, RTN_UNICAST, 186, 0, 0, [10, 1, 0, 0], Some(20), Some(10)));
+        // 2. Valid DelRoute with RTA_PRIORITY=20, protocol=186
+        buf.extend_from_slice(&build_route(RTM_DELROUTE, RTN_UNICAST, 186, 0, 0, [10, 1, 0, 0], Some(20), None));
+        // 3. RTN_PROHIBIT -> RouteAction::Prohibit
+        buf.extend_from_slice(&build_route(RTM_NEWROUTE, RTN_PROHIBIT, 4, 0, 0, [10, 2, 0, 0], Some(100), None));
+        // 4. RTM_F_CLONED -> skipped
+        buf.extend_from_slice(&build_route(RTM_NEWROUTE, RTN_UNICAST, 2, 0, RTM_F_CLONED, [10, 3, 0, 0], None, Some(10)));
+        // 5. rtm_src_len > 0 -> skipped
+        buf.extend_from_slice(&build_route(RTM_NEWROUTE, RTN_UNICAST, 2, 24, 0, [10, 4, 0, 0], None, Some(10)));
+        // 6. RTN_MULTICAST new + del -> skipped
+        buf.extend_from_slice(&build_route(RTM_NEWROUTE, RTN_MULTICAST, 2, 0, 0, [224, 0, 0, 0], None, Some(10)));
+        buf.extend_from_slice(&build_route(RTM_DELROUTE, RTN_MULTICAST, 2, 0, 0, [224, 0, 0, 0], None, None));
+        // 7. RTN_THROW new + del -> skipped
+        buf.extend_from_slice(&build_route(RTM_NEWROUTE, RTN_THROW, 4, 0, 0, [10, 5, 0, 0], None, None));
+        buf.extend_from_slice(&build_route(RTM_DELROUTE, RTN_THROW, 4, 0, 0, [10, 5, 0, 0], None, None));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 3);
+        match &events[0] {
+            NetlinkEvent::NewRoute(r) => {
+                assert_eq!(r.table, "internet");
+                assert_eq!(r.metric, 20);
+                assert_eq!(r.protocol, "186");
+                assert_eq!(r.action, RouteAction::Connected { dev: "swp1".to_string() });
+            }
+            other => panic!("expected NewRoute, got {:?}", other),
+        }
+        match &events[1] {
+            NetlinkEvent::DelRoute { table, metric, protocol, .. } => {
+                assert_eq!(table, "internet");
+                assert_eq!(*metric, Some(20));
+                assert_eq!(protocol.as_deref(), Some("186"));
+            }
+            other => panic!("expected DelRoute, got {:?}", other),
+        }
+        match &events[2] {
+            NetlinkEvent::NewRoute(r) => {
+                assert_eq!(r.action, RouteAction::Prohibit);
+                assert_eq!(r.metric, 100);
+            }
+            other => panic!("expected Prohibit NewRoute, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_rtnh_dead_linkdown_16bit_weights_resilient_group_and_skips_nha_fdb() {
+        let mut ifmap = BTreeMap::new();
+        ifmap.insert(10, "swp1".to_string());
+        ifmap.insert(11, "swp2".to_string());
+        let mut vrfmap = BTreeMap::new();
+
+        // 1. Multipath route with dead + linkdown + hops=255 (weight=256)
+        let mut route_body = vec![0u8; std::mem::size_of::<RtMsg>()];
+        route_body[0] = AF_INET;
+        route_body[1] = 24;
+        route_body[4] = 254;
+        route_body[7] = RTN_UNICAST;
+        push_attr(&mut route_body, RTA_DST, &[198, 51, 100, 0]);
+        let mut mp = Vec::new();
+        for (ifidx, flags, hops, gw) in [
+            (10i32, RTNH_F_DEAD as u8, 255u8, [192, 0, 2, 1]),
+            (11i32, RTNH_F_LINKDOWN as u8, 0u8, [192, 0, 2, 2]),
+            (11i32, 0u8, 9u8, [192, 0, 2, 3]),
+        ] {
+            let mut nh = Vec::new();
+            nh.extend_from_slice(&0u16.to_ne_bytes());
+            nh.push(flags);
+            nh.push(hops);
+            nh.extend_from_slice(&ifidx.to_ne_bytes());
+            push_attr(&mut nh, RTA_GATEWAY, &gw);
+            let nlen = nh.len() as u16;
+            nh[0..2].copy_from_slice(&nlen.to_ne_bytes());
+            mp.extend_from_slice(&nh);
+        }
+        push_attr(&mut route_body, RTA_MULTIPATH, &mp);
+
+        // 2. Single nexthop with RTNH_F_LINKDOWN
+        let mut nh_down = vec![0u8; std::mem::size_of::<NhMsg>()];
+        nh_down[0] = AF_INET;
+        nh_down[4..8].copy_from_slice(&RTNH_F_LINKDOWN.to_ne_bytes());
+        push_attr(&mut nh_down, NHA_ID, &101u32.to_ne_bytes());
+        push_attr(&mut nh_down, NHA_OIF, &10u32.to_ne_bytes());
+        push_attr(&mut nh_down, NHA_GATEWAY, &[192, 0, 2, 1]);
+
+        // 3. Resilient nexthop group with weight byte 255 -> 256u16
+        let mut nh_grp = vec![0u8; std::mem::size_of::<NhMsg>()];
+        push_attr(&mut nh_grp, NHA_ID, &102u32.to_ne_bytes());
+        push_attr(&mut nh_grp, NHA_GROUP_TYPE, &NEXTHOP_GRP_TYPE_RES.to_ne_bytes());
+        let mut grp = Vec::new();
+        grp.extend_from_slice(&101u32.to_ne_bytes());
+        grp.push(255u8);
+        grp.push(0);
+        grp.extend_from_slice(&0u16.to_ne_bytes());
+        push_attr(&mut nh_grp, NHA_GROUP, &grp);
+
+        // 4. FDB nexthop (NHA_FDB flag) -> skipped
+        let mut nh_fdb = vec![0u8; std::mem::size_of::<NhMsg>()];
+        nh_fdb[0] = AF_INET;
+        push_attr(&mut nh_fdb, NHA_ID, &103u32.to_ne_bytes());
+        push_attr(&mut nh_fdb, NHA_FDB, &[]);
+        push_attr(&mut nh_fdb, NHA_GATEWAY, &[192, 0, 2, 9]);
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&wrap_nlmsg(RTM_NEWROUTE, &route_body));
+        buf.extend_from_slice(&wrap_nlmsg(RTM_NEWNEXTHOP, &nh_down));
+        buf.extend_from_slice(&wrap_nlmsg(RTM_NEWNEXTHOP, &nh_grp));
+        buf.extend_from_slice(&wrap_nlmsg(RTM_NEWNEXTHOP, &nh_fdb));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 3);
+        match &events[0] {
+            NetlinkEvent::NewRoute(r) => match &r.action {
+                RouteAction::Multipath(branches) => {
+                    let v = branches.to_vec();
+                    assert_eq!(v.len(), 3);
+                    assert_eq!(v[0].weight, 256);
+                    assert!(v[0].dead_or_linkdown);
+                    assert_eq!(v[1].weight, 1);
+                    assert!(v[1].dead_or_linkdown);
+                    assert_eq!(v[2].weight, 10);
+                    assert!(!v[2].dead_or_linkdown);
+                }
+                other => panic!("expected Multipath, got {:?}", other),
+            },
+            other => panic!("expected NewRoute, got {:?}", other),
+        }
+        match &events[1] {
+            NetlinkEvent::NewNexthop(nh) => {
+                assert_eq!(nh.id.as_u32(), 101);
+                assert_eq!(
+                    nh.spec,
+                    NexthopSpec::Single {
+                        dev: "swp1".to_string(),
+                        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                        dead_or_linkdown: true,
+                    }
+                );
+            }
+            other => panic!("expected Single NewNexthop, got {:?}", other),
+        }
+        match &events[2] {
+            NetlinkEvent::NewNexthop(nh) => {
+                assert_eq!(nh.id.as_u32(), 102);
+                match &nh.spec {
+                    NexthopSpec::Group(members) => {
+                        assert_eq!(members.first().id.as_u32(), 101);
+                        assert_eq!(members.first().weight, 256);
+                    }
+                    other => panic!("expected Group, got {:?}", other),
+                }
+            }
+            other => panic!("expected Group NewNexthop, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn addr_prefers_ifindex_over_ifa_label_and_handles_tentative_dadfailed() {
+        let mut ifmap = BTreeMap::new();
+        ifmap.insert(12, "swp32".to_string());
+        let mut vrfmap = BTreeMap::new();
+
+        let make_addr = |family: u8,
+                         prefixlen: u8,
+                         ifa_flags: u8,
+                         ifa_index: u32,
+                         ip: &[u8],
+                         label: Option<&str>,
+                         ext_flags: Option<u32>| {
+            let mut body = vec![0u8; std::mem::size_of::<IfAddrMsg>()];
+            body[0] = family;
+            body[1] = prefixlen;
+            body[2] = ifa_flags;
+            body[4..8].copy_from_slice(&ifa_index.to_ne_bytes());
+            push_attr(&mut body, IFA_LOCAL, ip);
+            if let Some(l) = label {
+                push_attr(&mut body, IFA_LABEL, format!("{}\0", l).as_bytes());
+            }
+            if let Some(ef) = ext_flags {
+                push_attr(&mut body, IFA_FLAGS, &ef.to_ne_bytes());
+            }
+            wrap_nlmsg(RTM_NEWADDR, &body)
+        };
+
+        let v6_a = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets();
+        let v6_b = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).octets();
+        let v6_c = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3).octets();
+
+        let mut buf = Vec::new();
+        // 1. Known ifindex 12 with alias label "swp32:0" -> must use "swp32"
+        buf.extend_from_slice(&make_addr(AF_INET, 24, 0, 12, &[192, 0, 2, 10], Some("swp32:0"), None));
+        // 2. Unknown ifindex 99 with alias label "swp5:1" -> strips ":1" fallback -> "swp5"
+        buf.extend_from_slice(&make_addr(AF_INET, 24, 0, 99, &[192, 0, 2, 11], Some("swp5:1"), None));
+        // 3. Tentative (not optimistic) -> skipped
+        buf.extend_from_slice(&make_addr(AF_INET6, 64, 0, 12, &v6_a, None, Some(IFA_F_TENTATIVE)));
+        // 4. Tentative + Optimistic -> emitted as NewAddr
+        buf.extend_from_slice(&make_addr(AF_INET6, 64, 0, 12, &v6_b, None, Some(IFA_F_TENTATIVE | IFA_F_OPTIMISTIC)));
+        // 5. DADFAILED -> emitted as DelAddr
+        buf.extend_from_slice(&make_addr(AF_INET6, 64, 0, 12, &v6_c, None, Some(IFA_F_DADFAILED)));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 4);
+        match &events[0] {
+            NetlinkEvent::NewAddr(a) => assert_eq!(a.ifname, "swp32"),
+            other => panic!("expected NewAddr swp32, got {:?}", other),
+        }
+        match &events[1] {
+            NetlinkEvent::NewAddr(a) => assert_eq!(a.ifname, "swp5"),
+            other => panic!("expected NewAddr swp5, got {:?}", other),
+        }
+        match &events[2] {
+            NetlinkEvent::NewAddr(a) => assert_eq!(a.addr, IpAddr::V6(Ipv6Addr::from(v6_b))),
+            other => panic!("expected optimistic NewAddr, got {:?}", other),
+        }
+        match &events[3] {
+            NetlinkEvent::DelAddr(a) => assert_eq!(a.addr, IpAddr::V6(Ipv6Addr::from(v6_c))),
+            other => panic!("expected DADFAILED DelAddr, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_af_bridge_fdb_add_del_skips_ntf_proxy_and_handles_nud_incomplete() {
+        let mut ifmap = BTreeMap::new();
+        ifmap.insert(20, "swp3".to_string());
+        let mut vrfmap = BTreeMap::new();
+
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let make_fdb = |msg_type: u16, ndm_flags: u8, lladdr: &[u8], vlan: Option<u16>| {
+            let mut body = vec![0u8; std::mem::size_of::<NdMsg>()];
+            body[0] = AF_BRIDGE;
+            body[4..8].copy_from_slice(&20i32.to_ne_bytes());
+            body[10] = ndm_flags;
+            push_attr(&mut body, NDA_LLADDR, lladdr);
+            if let Some(v) = vlan {
+                push_attr(&mut body, NDA_VLAN, &v.to_ne_bytes());
+            }
+            wrap_nlmsg(msg_type, &body)
+        };
+
+        // Proxy IPv4 neigh -> skipped
+        let mut proxy_v4 = vec![0u8; std::mem::size_of::<NdMsg>()];
+        proxy_v4[0] = AF_INET;
+        proxy_v4[4..8].copy_from_slice(&20i32.to_ne_bytes());
+        proxy_v4[10] = NTF_PROXY;
+        push_attr(&mut proxy_v4, NDA_DST, &[192, 0, 2, 50]);
+
+        // NUD_INCOMPLETE IPv4 neigh -> is_failed == true
+        let mut incomplete_v4 = vec![0u8; std::mem::size_of::<NdMsg>()];
+        incomplete_v4[0] = AF_INET;
+        incomplete_v4[4..8].copy_from_slice(&20i32.to_ne_bytes());
+        incomplete_v4[8..10].copy_from_slice(&NUD_INCOMPLETE.to_ne_bytes());
+        push_attr(&mut incomplete_v4, NDA_DST, &[192, 0, 2, 51]);
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&make_fdb(RTM_NEWNEIGH, NTF_EXT_LEARNED | NTF_STICKY, &mac, Some(100)));
+        buf.extend_from_slice(&make_fdb(RTM_DELNEIGH, 0, &mac, Some(100)));
+        buf.extend_from_slice(&make_fdb(RTM_NEWNEIGH, NTF_PROXY, &mac, Some(100)));
+        buf.extend_from_slice(&wrap_nlmsg(RTM_NEWNEIGH, &proxy_v4));
+        buf.extend_from_slice(&wrap_nlmsg(RTM_NEWNEIGH, &incomplete_v4));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0],
+            NetlinkEvent::BridgeFdbAdd {
+                dev: "swp3".to_string(),
+                mac: UnicastMac::try_new(mac).unwrap(),
+                vid: Some(BridgeVid::try_new(100).unwrap()),
+                is_extern_learn: true,
+                is_sticky: true,
+            }
+        );
+        assert_eq!(
+            events[1],
+            NetlinkEvent::BridgeFdbDel {
+                dev: "swp3".to_string(),
+                mac: UnicastMac::try_new(mac).unwrap(),
+                vid: Some(BridgeVid::try_new(100).unwrap()),
+            }
+        );
+        match &events[2] {
+            NetlinkEvent::NewNeigh(n) => {
+                assert_eq!(n.dst, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 51)));
+                assert!(n.is_failed);
+            }
+            other => panic!("expected incomplete NewNeigh, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_rtm_newvlan_and_rtm_delvlan_single_and_ranges() {
+        let mut ifmap = BTreeMap::new();
+        ifmap.insert(30, "swp4".to_string());
+        let mut vrfmap = BTreeMap::new();
+
+        let make_brvlan = |msg_type: u16, entries: &[(u16, u16, Option<u16>)]| {
+            let mut body = vec![0u8; std::mem::size_of::<BrVlanMsg>()];
+            body[0] = AF_BRIDGE;
+            body[4..8].copy_from_slice(&30u32.to_ne_bytes());
+            for &(flags, start_vid, end_vid) in entries {
+                let mut entry = Vec::new();
+                let mut info = [0u8; 4];
+                info[0..2].copy_from_slice(&flags.to_ne_bytes());
+                info[2..4].copy_from_slice(&start_vid.to_ne_bytes());
+                push_attr(&mut entry, BRIDGE_VLANDB_ENTRY_INFO, &info);
+                if let Some(ev) = end_vid {
+                    push_attr(&mut entry, BRIDGE_VLANDB_ENTRY_RANGE, &ev.to_ne_bytes());
+                }
+                push_attr(&mut body, BRIDGE_VLANDB_ENTRY | NLA_F_NESTED, &entry);
+            }
+            wrap_nlmsg(msg_type, &body)
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&make_brvlan(
+            RTM_NEWVLAN,
+            &[
+                (BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED, 10, None),
+                (BRIDGE_VLAN_INFO_UNTAGGED, 20, Some(22)),
+            ],
+        ));
+        buf.extend_from_slice(&make_brvlan(RTM_DELVLAN, &[(0, 20, Some(21))]));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            NetlinkEvent::BridgeVlan(BridgeVlanInfo {
+                ifname: "swp4".to_string(),
+                vlans: vec![
+                    BridgeVid::try_new(10).unwrap(),
+                    BridgeVid::try_new(20).unwrap(),
+                    BridgeVid::try_new(21).unwrap(),
+                    BridgeVid::try_new(22).unwrap(),
+                ],
+                untagged_vlans: vec![
+                    BridgeVid::try_new(10).unwrap(),
+                    BridgeVid::try_new(20).unwrap(),
+                    BridgeVid::try_new(21).unwrap(),
+                    BridgeVid::try_new(22).unwrap(),
+                ],
+                pvid: Some(BridgeVid::try_new(10).unwrap()),
+            })
+        );
+        assert_eq!(
+            events[1],
+            NetlinkEvent::BridgeVlanDel {
+                ifname: "swp4".to_string(),
+                vids: vec![
+                    BridgeVid::try_new(20).unwrap(),
+                    BridgeVid::try_new(21).unwrap(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn tc_flower_handles_skip_hw_gact_prob_and_tcm_parent_guards() {
+        let mut ifmap = BTreeMap::new();
+        let mut vrfmap = BTreeMap::new();
+
+        let make_flower = |handle: u32, flower_flags: Option<u32>, with_prob: bool| {
+            let mut body = vec![0u8; std::mem::size_of::<TcMsg>()];
+            body[4..8].copy_from_slice(&55i32.to_ne_bytes());
+            body[8..12].copy_from_slice(&handle.to_ne_bytes());
+            body[12..16].copy_from_slice(&TC_H_MIN_INGRESS.to_ne_bytes());
+            body[16..20].copy_from_slice(&((100u32 << 16) | (ETH_P_IP.to_be() as u32)).to_ne_bytes());
+            push_attr(&mut body, TCA_KIND, b"flower\0");
+            push_attr(&mut body, TCA_CHAIN, &TC_ACL_CHAIN.to_ne_bytes());
+            let mut opts = Vec::new();
+            push_attr(&mut opts, TCA_FLOWER_KEY_ETH_TYPE, &ETH_P_IP.to_be_bytes());
+            if let Some(fl) = flower_flags {
+                push_attr(&mut opts, TCA_FLOWER_FLAGS, &fl.to_ne_bytes());
+            }
+            let mut gact_parms = [0u8; 20];
+            gact_parms[8..12].copy_from_slice(&TC_ACT_SHOT.to_ne_bytes());
+            let mut act_opts = Vec::new();
+            push_attr(&mut act_opts, TCA_GACT_PARMS, &gact_parms);
+            if with_prob {
+                push_attr(&mut act_opts, TCA_GACT_PROB, &[0u8; 8]);
+            }
+            let mut act_entry = Vec::new();
+            push_attr(&mut act_entry, TCA_ACT_KIND, b"gact\0");
+            push_attr(&mut act_entry, TCA_ACT_OPTIONS | NLA_F_NESTED, &act_opts);
+            let mut act_tab = Vec::new();
+            push_attr(&mut act_tab, 1 | NLA_F_NESTED, &act_entry);
+            push_attr(&mut opts, TCA_FLOWER_ACT | NLA_F_NESTED, &act_tab);
+            push_attr(&mut body, TCA_OPTIONS | NLA_F_NESTED, &opts);
+            wrap_nlmsg(RTM_NEWTFILTER, &body)
+        };
+
+        // Non-clsact DELQDISC (e.g. egress root qdisc) -> ignored
+        let mut delq_non_clsact = vec![0u8; std::mem::size_of::<TcMsg>()];
+        delq_non_clsact[4..8].copy_from_slice(&55i32.to_ne_bytes());
+        delq_non_clsact[8..12].copy_from_slice(&0x0001_0000u32.to_ne_bytes());
+        delq_non_clsact[12..16].copy_from_slice(&0xffff_ffffu32.to_ne_bytes());
+
+        // Non-ingress DELTFILTER (egress handle 0xffff_fff3) -> ignored even on chain 100
+        let mut deltf_egress = vec![0u8; std::mem::size_of::<TcMsg>()];
+        deltf_egress[4..8].copy_from_slice(&55i32.to_ne_bytes());
+        deltf_egress[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        deltf_egress[12..16].copy_from_slice(&0xffff_fff3u32.to_ne_bytes());
+        deltf_egress[16..20].copy_from_slice(&(100u32 << 16).to_ne_bytes());
+        push_attr(&mut deltf_egress, TCA_CHAIN, &TC_ACL_CHAIN.to_ne_bytes());
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&make_flower(1, Some(TCA_CLS_FLAGS_SKIP_HW), false));
+        buf.extend_from_slice(&make_flower(2, None, true));
+        buf.extend_from_slice(&wrap_nlmsg(RTM_DELQDISC, &delq_non_clsact));
+        buf.extend_from_slice(&wrap_nlmsg(RTM_DELTFILTER, &deltf_egress));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            NetlinkEvent::TcFlowerAdd(f) => {
+                assert_eq!(f.handle, 2);
+                assert!(f.unsupported_attrs.iter().any(|s| s == "gact_prob"));
+            }
+            other => panic!("expected TcFlowerAdd with gact_prob, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_link_kind_bond_other_8021ad_and_nla_net_byteorder_mask() {
+        let mut ifmap = BTreeMap::new();
+        let mut vrfmap = BTreeMap::new();
+
+        let make_kind_link = |ifindex: i32,
+                              name: &str,
+                              kind: &str,
+                              vlan_id: Option<u16>,
+                              vlan_proto: Option<u16>,
+                              addr: Option<&[u8]>| {
+            let mut body = vec![0u8; std::mem::size_of::<IfInfoMsg>()];
+            body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+            push_attr(&mut body, IFLA_IFNAME, format!("{}\0", name).as_bytes());
+            if let Some(a) = addr {
+                push_attr(&mut body, IFLA_ADDRESS, a);
+            }
+            let mut linfo = Vec::new();
+            push_attr(&mut linfo, IFLA_INFO_KIND, format!("{}\0", kind).as_bytes());
+            if vlan_id.is_some() || vlan_proto.is_some() {
+                let mut idata = Vec::new();
+                if let Some(vid) = vlan_id {
+                    push_attr(&mut idata, IFLA_VLAN_ID, &vid.to_ne_bytes());
+                }
+                if let Some(proto) = vlan_proto {
+                    // Include NLA_F_NET_BYTEORDER (1 << 14) to verify 0x3fff mask
+                    push_attr(&mut idata, IFLA_VLAN_PROTOCOL | (1 << 14), &proto.to_be_bytes());
+                }
+                push_attr(&mut linfo, IFLA_INFO_DATA | NLA_F_NESTED, &idata);
+            }
+            push_attr(&mut body, IFLA_LINKINFO | NLA_F_NESTED, &linfo);
+            wrap_nlmsg(RTM_NEWLINK, &body)
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&make_kind_link(10, "bond0", "bond", None, None, Some(&[0x02, 0, 0, 0, 0, 1])));
+        buf.extend_from_slice(&make_kind_link(11, "veth0", "veth", None, None, Some(&[10, 0, 0, 1])));
+        buf.extend_from_slice(&make_kind_link(12, "swp1.100", "vlan", Some(100), Some(0x88a8), None));
+        buf.extend_from_slice(&make_kind_link(13, "swp1.200", "vlan", Some(200), Some(ETH_P_8021Q), None));
+
+        let (events, _) = parse_netlink_buffer(&buf, &mut ifmap, &mut vrfmap).unwrap();
+        assert_eq!(events.len(), 4);
+        match &events[0] {
+            NetlinkEvent::NewLink(li) => {
+                assert_eq!(li.kind, LinkKind::Bond);
+                assert!(li.mac.is_some());
+            }
+            other => panic!("expected Bond link, got {:?}", other),
+        }
+        match &events[1] {
+            NetlinkEvent::NewLink(li) => {
+                assert_eq!(li.kind, LinkKind::Other("veth".to_string()));
+                assert_eq!(li.mac, None); // 4-byte IFLA_ADDRESS rejected
+            }
+            other => panic!("expected Other(veth) link, got {:?}", other),
+        }
+        match &events[2] {
+            NetlinkEvent::NewLink(li) => {
+                assert_eq!(li.kind, LinkKind::Other("vlan-0x88a8".to_string()));
+                assert_eq!(li.vlan_id, None);
+            }
+            other => panic!("expected 802.1ad Other link, got {:?}", other),
+        }
+        match &events[3] {
+            NetlinkEvent::NewLink(li) => {
+                assert_eq!(li.kind, LinkKind::Vlan);
+                assert_eq!(li.vlan_id, Some(ExternalVid::try_new(200).unwrap()));
+            }
+            other => panic!("expected 802.1Q Vlan link, got {:?}", other),
+        }
+
+        // Verify iter_attrs strips both NLA_F_NESTED (0x8000) and NLA_F_NET_BYTEORDER (0x4000).
+        let mut raw_attrs = Vec::new();
+        push_attr(&mut raw_attrs, IFLA_MTU | 0x4000, &9000u32.to_ne_bytes());
+        push_attr(&mut raw_attrs, IFLA_IFNAME | 0xc000, b"swp1\0");
+        let decoded = iter_attrs(&raw_attrs);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].0, IFLA_MTU);
+        assert_eq!(parse_u32_ne(decoded[0].1), Some(9000));
+        assert_eq!(decoded[1].0, IFLA_IFNAME);
+        assert_eq!(parse_cstr(decoded[1].1), "swp1");
     }
 }
