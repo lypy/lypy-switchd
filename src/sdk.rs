@@ -148,6 +148,7 @@ unsafe extern "C" {
     fn bde_hw_unit_get(unit: c_int, inverse: c_int) -> c_int;
     fn bcm_linkscan_mode_set(unit: c_int, port: ffi::bcm_port_t, mode: c_int) -> c_int;
     fn bcm_linkscan_enable_set(unit: c_int, us: c_int) -> c_int;
+    fn bcm_l2_age_timer_set(unit: c_int, age_seconds: c_int) -> c_int;
     fn bcm_linkscan_register(
         unit: c_int,
         f: Option<unsafe extern "C" fn(c_int, ffi::bcm_port_t, *mut ffi::bcm_port_info_t)>,
@@ -812,7 +813,11 @@ pub trait DataplaneBackend {
     fn stat_custom_add(&mut self, unit: i32, port: i32, stat_id: u32, trigger: u32) -> Result<bool, SdkError>;
     fn port_speed_mbps(&mut self, unit: i32, port: LogicalPort) -> Result<u32, SdkError>;
     fn port_link_up(&mut self, unit: i32, port: LogicalPort) -> Result<bool, SdkError>;
+    fn cached_port_link(&self, _port: LogicalPort) -> Option<(bool, u32)> {
+        None
+    }
     fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError>;
+    fn l2_age_timer_set(&mut self, unit: i32, age_seconds: i32) -> Result<(), SdkError>;
     fn drain_linkscan_events(&mut self) -> Vec<(LogicalPort, bool)> {
         Vec::new()
     }
@@ -861,6 +866,29 @@ impl<T: DataplaneBackend + ?Sized> SdkStatOps for T {
     }
 }
 
+/// Target hardware counter DMA thread interval (3 s) to reduce bcmCNTR.0 CPU overhead.
+pub const COUNTER_DMA_INTERVAL_US: i32 = 3_000_000;
+
+/// Target L2 hardware MAC ageing timer (seconds) matching the Linux bridge default.
+pub const L2_AGE_TIMER_SECS: i32 = 300;
+
+/// Apply the steady-state counter DMA interval via diag shell (`cmd_esw_counter`),
+/// which pre-loads `soc->counter_flags` (preserving `SOC_COUNTER_F_DMA`) and
+/// `soc->counter_pbmp` before invoking `soc_counter_start`.
+pub fn configure_counter_dma_interval(ops: &mut dyn SdkInitOps, unit: i32) {
+    let cmd = format!("counter Interval={}", COUNTER_DMA_INTERVAL_US);
+    match ops.run_diag_cmd(unit, &cmd) {
+        Ok(()) => eprintln!(
+            "INFO: configured counter DMA interval={}us",
+            COUNTER_DMA_INTERVAL_US
+        ),
+        Err(e) => eprintln!(
+            "WARN: failed to configure counter DMA interval={}us (non-fatal): {}",
+            COUNTER_DMA_INTERVAL_US, e
+        ),
+    }
+}
+
 /// Cached per-port link state so linkscan skips redundant sysfs/ethtool syscalls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachedPortLink {
@@ -880,12 +908,21 @@ pub fn update_port_link_cache(
     true
 }
 
+/// True when the cached link entry already reflects the polled link-up boolean.
+pub fn link_cache_matches_status(cached: Option<&CachedPortLink>, link_up: bool) -> bool {
+    matches!(
+        (cached, link_up),
+        (Some(CachedPortLink::Up { .. }), true) | (Some(CachedPortLink::Down), false)
+    )
+}
+
 #[cfg(feature = "openbcm")]
 pub struct BcmBackend {
     unit: i32,
     tc_sock: Option<crate::netlink::NetlinkSocket>,
     active_ports: BTreeSet<LogicalPort>,
     link_cache: BTreeMap<LogicalPort, CachedPortLink>,
+    link_cache_dirty: BTreeSet<LogicalPort>,
     field_ranges: BTreeMap<(bool, u16, u16), ffi::bcm_field_range_t>,
     field_range_refs: BTreeMap<(bool, u16, u16), usize>,
     field_entry_ranges: BTreeMap<i32, Vec<(bool, u16, u16)>>,
@@ -907,6 +944,7 @@ impl BcmBackend {
             tc_sock: None,
             active_ports: BTreeSet::new(),
             link_cache: BTreeMap::new(),
+            link_cache_dirty: BTreeSet::new(),
             field_ranges: BTreeMap::new(),
             field_range_refs: BTreeMap::new(),
             field_entry_ranges: BTreeMap::new(),
@@ -1129,6 +1167,7 @@ impl BcmBackend {
             ("bcm_stat_custom_delete_all", bcm_stat_custom_delete_all as *const () as usize),
             ("bcm_linkscan_mode_set", bcm_linkscan_mode_set as *const () as usize),
             ("bcm_linkscan_enable_set", bcm_linkscan_enable_set as *const () as usize),
+            ("bcm_l2_age_timer_set", bcm_l2_age_timer_set as *const () as usize),
             ("bcm_linkscan_register", bcm_linkscan_register as *const () as usize),
             ("bcm_stat_sync", bcm_stat_sync as *const () as usize),
             ("bcm_port_sample_rate_set", bcm_port_sample_rate_set as *const () as usize),
@@ -1368,6 +1407,7 @@ impl DataplaneBackend for BcmBackend {
             config_file,
         };
         board.init_asic(unit, &mut init_ops)?;
+        configure_counter_dma_interval(&mut init_ops, unit);
         Self::purge_stale_knet(unit, true)?;
         Ok(())
     }
@@ -1652,6 +1692,7 @@ impl DataplaneBackend for BcmBackend {
                 format!("port={} enable={}", port, enable),
             ));
         }
+        self.link_cache_dirty.insert(port);
         Ok(())
     }
 
@@ -1673,6 +1714,7 @@ impl DataplaneBackend for BcmBackend {
                 format!("port={} full={}", port, full),
             ));
         }
+        self.link_cache_dirty.insert(port);
         Ok(())
     }
 
@@ -1694,6 +1736,7 @@ impl DataplaneBackend for BcmBackend {
                 format!("port={} type={} val={}", port, ctrl_type, value),
             ));
         }
+        self.link_cache_dirty.insert(port);
         Ok(())
     }
 
@@ -3455,6 +3498,7 @@ impl DataplaneBackend for BcmBackend {
         if rv < 0 {
             return Err(SdkError::new("bcm_port_enable_set", rv, format!("port={}", port)));
         }
+        self.link_cache_dirty.insert(port);
         Ok(())
     }
 
@@ -3530,6 +3574,16 @@ impl DataplaneBackend for BcmBackend {
         Ok(status != 0)
     }
 
+    fn cached_port_link(&self, port: LogicalPort) -> Option<(bool, u32)> {
+        if self.link_cache_dirty.contains(&port) {
+            return None;
+        }
+        match self.link_cache.get(&port)? {
+            CachedPortLink::Down => Some((false, 0)),
+            CachedPortLink::Up { speed_mbps, .. } => Some((true, *speed_mbps)),
+        }
+    }
+
     fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
         let unit = self.unit;
         if let Ok(mut q) = LINKSCAN_EVENTS.lock() {
@@ -3556,6 +3610,19 @@ impl DataplaneBackend for BcmBackend {
         if rv < 0 {
             return Err(SdkError::new("bcm_linkscan_enable_set", rv, format!("unit={} us={}", unit, interval_us)));
         }
+        Ok(())
+    }
+
+    fn l2_age_timer_set(&mut self, unit: i32, age_seconds: i32) -> Result<(), SdkError> {
+        let rv = unsafe { bcm_l2_age_timer_set(unit, age_seconds) };
+        if rv < 0 {
+            return Err(SdkError::new(
+                "bcm_l2_age_timer_set",
+                rv,
+                format!("unit={} secs={}", unit, age_seconds),
+            ));
+        }
+        eprintln!("INFO: configured L2 hardware age timer={}s", age_seconds);
         Ok(())
     }
 
@@ -3592,6 +3659,7 @@ impl DataplaneBackend for BcmBackend {
         } else {
             CachedPortLink::Down
         };
+        self.link_cache_dirty.remove(&port);
         if !update_port_link_cache(&mut self.link_cache, port, next) {
             return Ok(());
         }
@@ -3639,11 +3707,15 @@ impl DataplaneBackend for BcmBackend {
             let rv = unsafe { ffi::bcm_port_link_status_get(unit, port.as_raw(), &mut status) };
             if rv >= 0 {
                 let link_up = status != 0;
-                let was_up = matches!(self.link_cache.get(port), Some(CachedPortLink::Up { .. }));
+                let cached = self.link_cache.get(port);
+                let was_up = matches!(cached, Some(CachedPortLink::Up { .. }));
                 if was_up && !link_up {
                     down_ports.push(*port);
                 }
-                self.port_link_status_apply(unit, *port, ifname, link_up)?;
+                let dirty = self.link_cache_dirty.remove(port);
+                if dirty || !link_cache_matches_status(cached, link_up) {
+                    self.port_link_status_apply(unit, *port, ifname, link_up)?;
+                }
             }
         }
         Ok(down_ports)
@@ -3734,12 +3806,17 @@ pub struct DryRunBackend {
     pub l3_route_classes: BTreeMap<(i32, RoutePrefix), u32>,
     pub l3_host_classes: BTreeMap<(i32, IpAddr), u32>,
     pub port_enables: BTreeMap<LogicalPort, bool>,
+    pub port_enable_calls: Vec<(LogicalPort, bool)>,
     pub linkscan_interval_us: Option<i32>,
+    pub l2_age_timer_secs: Option<i32>,
     pub linkscan_ports: BTreeMap<LogicalPort, String>,
     pub pending_linkscan_events: Vec<(LogicalPort, bool)>,
     pub applied_link_statuses: Vec<(LogicalPort, String, bool)>,
     pub linkscan_sync_count: usize,
     pub stat_sync_count: usize,
+    pub port_link_up_calls: usize,
+    pub port_speed_mbps_calls: usize,
+    pub mock_cached_links: BTreeMap<LogicalPort, (bool, u32)>,
     pub sflow_rates: BTreeMap<LogicalPort, i32>,
     pub sflow_filter_priority: Option<i32>,
     pub sflow_cosq_mapped: Option<i32>,
@@ -4450,6 +4527,7 @@ impl DataplaneBackend for DryRunBackend {
 
     fn port_enable_set(&mut self, _unit: i32, port: LogicalPort, enable: bool) -> Result<(), SdkError> {
         self.port_enables.insert(port, enable);
+        self.port_enable_calls.push((port, enable));
         Ok(())
     }
 
@@ -4479,11 +4557,33 @@ impl DataplaneBackend for DryRunBackend {
     }
 
     fn port_speed_mbps(&mut self, _unit: i32, port: LogicalPort) -> Result<u32, SdkError> {
+        self.port_speed_mbps_calls += 1;
         Ok(*self.mock_port_speeds_mbps.get(&port).unwrap_or(&10_000))
     }
 
     fn port_link_up(&mut self, _unit: i32, port: LogicalPort) -> Result<bool, SdkError> {
+        self.port_link_up_calls += 1;
         Ok(*self.mock_port_link_up.get(&port).unwrap_or(&true))
+    }
+
+    fn cached_port_link(&self, port: LogicalPort) -> Option<(bool, u32)> {
+        if let Some(&link) = self.mock_cached_links.get(&port) {
+            return Some(link);
+        }
+        // Preserve existing unit tests that mutate mock_port_link_up/mock_port_speeds_mbps
+        // directly without re-running sync_linkscan_ports.
+        if self.mock_port_link_up.contains_key(&port)
+            || self.mock_port_speeds_mbps.contains_key(&port)
+        {
+            return None;
+        }
+        let up = *self.linkscan_last_up.get(&port)?;
+        let speed = if up {
+            *self.mock_port_speeds_mbps.get(&port).unwrap_or(&10_000)
+        } else {
+            0
+        };
+        Some((up, speed))
     }
 
     fn enable_linkscan(&mut self, interval_us: i32, port_map: &[(LogicalPort, String)]) -> Result<(), SdkError> {
@@ -4493,6 +4593,12 @@ impl DataplaneBackend for DryRunBackend {
             self.linkscan_ports.insert(*port, ifname.clone());
         }
         self.ops_log.push(format!("enable_linkscan(us={}, ports={})", interval_us, port_map.len()));
+        Ok(())
+    }
+
+    fn l2_age_timer_set(&mut self, unit: i32, age_seconds: i32) -> Result<(), SdkError> {
+        self.l2_age_timer_secs = Some(age_seconds);
+        self.ops_log.push(format!("l2_age_timer_set(unit={}, secs={})", unit, age_seconds));
         Ok(())
     }
 
@@ -4549,7 +4655,7 @@ mod tests {
     #[test]
     fn verify_all_sdk_symbols_linked() {
         let syms = BcmBackend::symbol_table();
-        assert_eq!(syms.len(), 110);
+        assert_eq!(syms.len(), 111);
         for (name, addr) in syms {
             assert_ne!(addr, 0, "SDK symbol {} resolved to 0", name);
         }
@@ -4700,6 +4806,59 @@ mod tests {
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000, autoneg: false, duplex_full: true }));
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Up { speed_mbps: 100_000, autoneg: true, duplex_full: true }));
         assert!(update_port_link_cache(&mut cache, p, CachedPortLink::Down));
+    }
+
+    #[test]
+    fn link_cache_matches_status_skips_matching_state_only() {
+        let up = CachedPortLink::Up {
+            speed_mbps: 100_000,
+            autoneg: false,
+            duplex_full: true,
+        };
+        let down = CachedPortLink::Down;
+        assert!(!link_cache_matches_status(None, true));
+        assert!(!link_cache_matches_status(None, false));
+        assert!(link_cache_matches_status(Some(&up), true));
+        assert!(!link_cache_matches_status(Some(&up), false));
+        assert!(!link_cache_matches_status(Some(&down), true));
+        assert!(link_cache_matches_status(Some(&down), false));
+    }
+
+    #[test]
+    fn configure_counter_dma_interval_issues_3s_diag_command() {
+        struct MockOps {
+            cmds: Vec<String>,
+            fail: bool,
+        }
+        impl SdkInitOps for MockOps {
+            fn config_file(&self) -> &str {
+                "/etc/lypy-switchd/config.bcm"
+            }
+            fn system_init(&mut self, _unit: i32) -> Result<(), SdkError> {
+                Ok(())
+            }
+            fn run_diag_cmd(&mut self, _unit: i32, cmd: &str) -> Result<(), SdkError> {
+                self.cmds.push(cmd.to_string());
+                if self.fail {
+                    Err(SdkError::new("sh_process_command", -1, "unavailable"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut ops = MockOps {
+            cmds: Vec::new(),
+            fail: false,
+        };
+        configure_counter_dma_interval(&mut ops, 0);
+        assert_eq!(ops.cmds, vec!["counter Interval=3000000"]);
+
+        let mut failing = MockOps {
+            cmds: Vec::new(),
+            fail: true,
+        };
+        configure_counter_dma_interval(&mut failing, 0);
+        assert_eq!(failing.cmds, vec!["counter Interval=3000000"]);
     }
 
     #[test]

@@ -633,6 +633,9 @@ mod readiness {
             stats_path: &Path,
         ) -> Result<StatsSyncedGate, String> {
             rec.sync_port_links(backend).map_err(|e| e.to_string())?;
+            if let Err(e) = backend.stat_sync() {
+                eprintln!("WARN: initial boot stat_sync failed (non-fatal): {}", e);
+            }
             rec.poll_and_write_port_stats(backend, stats_path)?;
             Ok(StatsSyncedGate { _private: () })
         }
@@ -1638,7 +1641,10 @@ fn run_live(
     );
     ready_token.notify_ready();
 
+    const STATS_TICK_INTERVAL: Duration = Duration::from_secs(10);
+    const LINK_SAFETY_SYNC_INTERVAL: Duration = Duration::from_secs(60);
     let mut last_tick = Instant::now();
+    let mut last_link_safety_sync = Instant::now();
     while !SHUTDOWN.load(Ordering::Relaxed) {
         heartbeat_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Release);
         if SIGHUP_RECEIVED.swap(false, Ordering::AcqRel) {
@@ -1757,9 +1763,11 @@ fn run_live(
             last_sflow_cntr = Instant::now();
         }
 
-        if last_tick.elapsed() >= Duration::from_secs(5) {
+        if last_tick.elapsed() >= STATS_TICK_INTERVAL {
             sync_platform_telemetry_to_rec(&mut rec, &plat_telemetry, &wdt_kicked_flag);
-            let _ = rec.sync_port_links(&mut bcm);
+            if let Err(e) = rec.reconcile_bridge_svi_adjacencies(&mut bcm) {
+                eprintln!("WARN: reconcile_bridge_svi_adjacencies error: {}", e);
+            }
             if let Err(e) = rec.poll_and_write_port_stats(&mut bcm, stats_path) {
                 eprintln!("port stats poll error: {}", e);
             }
@@ -1770,6 +1778,11 @@ fn run_live(
                 publish_sflow_snapshot(&rec, &sflow_agent_name, &sflow_snapshot);
             }
             last_tick = Instant::now();
+        }
+
+        if last_link_safety_sync.elapsed() >= LINK_SAFETY_SYNC_INTERVAL {
+            let _ = rec.sync_port_links(&mut bcm);
+            last_link_safety_sync = Instant::now();
         }
     }
 

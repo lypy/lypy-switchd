@@ -757,6 +757,14 @@ impl SwitchReconciler {
             ))?;
         }
 
+        // Explicitly disable all front-panel ports before per-port VLAN/FEC/KNET setup so
+        // ports cannot train up prematurely before Netlink delivers IFF_UP=1.
+        for p in &cfg.porttab {
+            let lp = p.logical_port;
+            backend.port_enable_set(self.unit, lp, false)?;
+            self.port_admin_up.insert(lp, false);
+        }
+
         // Configure each front-panel port with dedicated internal PVID (3601..=3730) and KNET netif/filter
         self.created_vlans.insert(BridgeVid::VLAN_1.as_u16());
         let mut all_ports: Vec<(LogicalPort, String)> = Vec::new();
@@ -836,8 +844,6 @@ impl SwitchReconciler {
                 dest_netif_id: created_id,
             })?;
             self.report.knet_filters_count += 1;
-            backend.port_enable_set(self.unit, lp, true)?;
-            self.port_admin_up.insert(lp, true);
         }
 
         // Isolate non-bridge routed ports at L2
@@ -853,7 +859,8 @@ impl SwitchReconciler {
         }
 
         // Linkscan & sFlow
-        backend.enable_linkscan(250_000, &all_ports)?;
+        backend.enable_linkscan(500_000, &all_ports)?;
+        backend.l2_age_timer_set(self.unit, crate::sdk::L2_AGE_TIMER_SECS)?;
         self.report.linkscan_ports_count = all_ports.len();
         backend.sync_linkscan_ports(self.unit, &all_ports)?;
 
@@ -1471,7 +1478,7 @@ impl SwitchReconciler {
                 {
                     return Some(format!("ERROR: {}\n", e));
                 }
-                if set_autoneg.is_some() || set_duplex.is_some() {
+                if set_autoneg.is_some() || set_duplex.is_some() || set_fec.is_some() {
                     let _ = self.sync_port_links(backend);
                 }
                 Some("OK\n".to_string())
@@ -1650,7 +1657,7 @@ impl SwitchReconciler {
             .collect();
         let down_ports = backend.sync_linkscan_ports(self.unit, &port_map)?;
         for &(lp, _) in &port_map {
-            if let Ok(up) = backend.port_link_up(self.unit, lp) {
+            if let Some((up, _)) = backend.cached_port_link(lp) {
                 self.linkscan_port_up.insert(lp, up);
             }
         }
@@ -5206,7 +5213,6 @@ impl SwitchReconciler {
         out_path: &Path,
         proc_dev_path: &Path,
     ) -> Result<(), String> {
-        backend.stat_sync().map_err(|e| e.to_string())?;
         let updated_at_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -5308,8 +5314,12 @@ impl SwitchReconciler {
                 rx_drop_ripd6,
                 rx_l3_ttl_punts,
             );
-            let oper_up = backend.port_link_up(self.unit, port).unwrap_or(false);
-            let speed_mbps = backend.port_speed_mbps(self.unit, port).unwrap_or(0);
+            let (oper_up, speed_mbps) = backend.cached_port_link(port).unwrap_or_else(|| {
+                (
+                    backend.port_link_up(self.unit, port).unwrap_or(false),
+                    backend.port_speed_mbps(self.unit, port).unwrap_or(0),
+                )
+            });
             let rx_packets = rx_ucast.saturating_add(rx_nucast);
             let tx_packets = tx_ucast.saturating_add(tx_nucast);
             let comma = if idx + 1 < total { "," } else { "" };
@@ -5717,7 +5727,6 @@ impl SwitchReconciler {
         &self,
         backend: &mut B,
     ) -> Result<Vec<PortCounterSnapshot>, String> {
-        backend.stat_sync().map_err(|e| e.to_string())?;
         let mut snaps = Vec::with_capacity(self.port_map.len());
         for (ifname, &port) in &self.port_map {
             let Some(link) = self.links.get(ifname) else {
@@ -5732,8 +5741,12 @@ impl SwitchReconciler {
                 continue;
             };
             let admin_up = (link.flags & 0x1) != 0;
-            let oper_up = backend.port_link_up(self.unit, port).unwrap_or(false);
-            let speed_mbps = backend.port_speed_mbps(self.unit, port).unwrap_or(10_000);
+            let (oper_up, speed_mbps) = backend.cached_port_link(port).unwrap_or_else(|| {
+                (
+                    backend.port_link_up(self.unit, port).unwrap_or(false),
+                    backend.port_speed_mbps(self.unit, port).unwrap_or(10_000),
+                )
+            });
             let if_speed = (speed_mbps as u64).saturating_mul(1_000_000);
 
             let stat = |b: &mut B, id: u32| b.stat_get(self.unit, port, id).unwrap_or(0);
@@ -6658,7 +6671,9 @@ mod tests {
             .unwrap();
         let _ = fs::remove_dir_all(&base);
 
-        assert_eq!(dry.linkscan_interval_us, Some(250_000));
+        assert_eq!(dry.linkscan_interval_us, Some(500_000));
+        assert_eq!(dry.l2_age_timer_secs, Some(300));
+        assert!(dry.ops_log.iter().any(|s| s == "l2_age_timer_set(unit=0, secs=300)"));
         assert_eq!(dry.linkscan_ports.len(), 5);
         assert_eq!(dry.sflow_rates.len(), 5);
         assert!(dry.sflow_rates.values().all(|&r| r > 0));
@@ -6747,7 +6762,7 @@ mod tests {
 
         let out = std::env::temp_dir().join("lypy-switchd-test-port-stats.json");
         rec.poll_and_write_port_stats(&mut dry, &out).unwrap();
-        assert_eq!(dry.stat_sync_count, 2);
+        assert_eq!(dry.stat_sync_count, 0);
         let txt = fs::read_to_string(&out).unwrap();
         assert!(txt.contains("swp30s1"));
         assert!(txt.contains("rx_packets"));
@@ -6762,6 +6777,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.sflow_agent_vrf_ifindex("internet"), None);
+    }
+
+    #[test]
+    fn stats_and_sflow_use_cached_port_link_without_stat_sync_or_phy_walks() {
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        rec.bootstrap(&mut dry, &sample_cfg(), "/etc/lypy-switchd/config.bcm").unwrap();
+        let (pname, _) = rec.port_map.iter().map(|(k, &v)| (k.clone(), v)).next().unwrap();
+        rec.apply_event(&mut dry, NetlinkEvent::NewLink(LinkInfo {
+            ifindex: 50, ifname: pname, mac: Some(mac([0x02, 0x00, 0x00, 0x00, 0x02, 0x56])),
+            mtu: 1500, flags: 0x1, link_ifname: None, master_ifname: None,
+            kind: LinkKind::Physical, vlan_id: None, vrf_table: None,
+        })).unwrap();
+        rec.reconcile_bridge_svi_adjacencies(&mut dry).unwrap();
+        dry.stat_sync_count = 0;
+        dry.port_link_up_calls = 0;
+        dry.port_speed_mbps_calls = 0;
+        for &port in rec.port_map.values() {
+            dry.mock_cached_links.insert(port, (true, 25_000));
+        }
+        let out = std::env::temp_dir().join("lypy-switchd-test-cached-port-stats.json");
+        rec.poll_and_write_port_stats(&mut dry, &out).unwrap();
+        let snaps = rec.collect_sflow_counters(&mut dry).unwrap();
+        assert!(!snaps.is_empty());
+        assert!(snaps.iter().all(|s| s.if_speed == 25_000_000_000 && s.if_status() == 3));
+        assert_eq!(dry.stat_sync_count, 0);
+        assert_eq!(dry.port_link_up_calls, 0);
+        assert_eq!(dry.port_speed_mbps_calls, 0);
+        let txt = fs::read_to_string(&out).unwrap();
+        assert!(txt.contains(r#""speed_mbps":25000"#));
+        assert!(txt.contains(r#""oper_up":true"#));
+        let _ = fs::remove_file(&out);
     }
 
     #[test]
@@ -10634,5 +10681,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.bridge_vlans.get("swp31s0").unwrap().vlans, vec![bvid1]);
+    }
+
+    #[test]
+    fn bootstrap_keeps_ports_admin_down_until_iff_up_without_double_bounce() {
+        let mut dry = DryRunBackend::new();
+        let mut rec = SwitchReconciler::new(0);
+        let cfg = sample_cfg();
+        rec.bootstrap(&mut dry, &cfg, "/etc/lypy-switchd/config.bcm").unwrap();
+
+        // Every bootstrapped port starts admin-down with zero enable(true) calls.
+        assert!(!cfg.porttab.is_empty());
+        for p in &cfg.porttab {
+            let port = p.logical_port;
+            assert_eq!(rec.port_admin_up.get(&port), Some(&false));
+            assert_eq!(dry.port_enables.get(&port), Some(&false));
+        }
+        assert_eq!(dry.port_enable_calls.len(), cfg.porttab.len());
+        assert!(dry.port_enable_calls.iter().all(|&(_, en)| !en));
+
+        // Initial Netlink snapshot with IFF_UP=0 emits zero port_enable_set calls (no Up -> Down bounce).
+        dry.port_enable_calls.clear();
+        let down_snapshot = vec![
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 6, ifname: "swp31s0".to_string(), mac: None, mtu: 1500, flags: 0,
+                link_ifname: None, master_ifname: None, kind: LinkKind::Physical, vlan_id: None, vrf_table: None,
+            }),
+            NetlinkEvent::NewLink(LinkInfo {
+                ifindex: 7, ifname: "swp31s1".to_string(), mac: None, mtu: 1500, flags: 0,
+                link_ifname: None, master_ifname: None, kind: LinkKind::Physical, vlan_id: None, vrf_table: None,
+            }),
+        ];
+        rec.apply_snapshot_events(&mut dry, down_snapshot).unwrap();
+        assert!(dry.port_enable_calls.is_empty());
+        assert_eq!(rec.port_admin_up.get(&lp(126)), Some(&false));
+        assert_eq!(rec.port_admin_up.get(&lp(127)), Some(&false));
+
+        // Receiving NewLink with IFF_UP=1 on swp31s0 emits exactly one enable(true) call;
+        // unconfigured swp31s1 remains admin-down.
+        rec.apply_event(&mut dry, NetlinkEvent::NewLink(LinkInfo {
+            ifindex: 6, ifname: "swp31s0".to_string(), mac: None, mtu: 1500, flags: 1,
+            link_ifname: None, master_ifname: None, kind: LinkKind::Physical, vlan_id: None, vrf_table: None,
+        })).unwrap();
+        assert_eq!(dry.port_enable_calls, vec![(lp(126), true)]);
+        assert_eq!(rec.port_admin_up.get(&lp(126)), Some(&true));
+        assert_eq!(dry.port_enables.get(&lp(126)), Some(&true));
+        assert_eq!(rec.port_admin_up.get(&lp(127)), Some(&false));
+        assert_eq!(dry.port_enables.get(&lp(127)), Some(&false));
+
+        // Duplicate NewLink with IFF_UP=1 emits no extra port_enable_set calls.
+        rec.apply_event(&mut dry, NetlinkEvent::NewLink(LinkInfo {
+            ifindex: 6, ifname: "swp31s0".to_string(), mac: None, mtu: 1500, flags: 1,
+            link_ifname: None, master_ifname: None, kind: LinkKind::Physical, vlan_id: None, vrf_table: None,
+        })).unwrap();
+        assert_eq!(dry.port_enable_calls, vec![(lp(126), true)]);
     }
 }
