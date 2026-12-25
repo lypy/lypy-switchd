@@ -92,7 +92,7 @@ pub const BUILTIN_IPV6_SOURCE_MARTIANS: [([u16; 8], u8); 3] = [
 /// - GID 4 (`ControlPlane`): `IpType = Ipv4Any` or `IpType = Ipv6` only
 /// - GID 5 (`L2Ebtables`): `IpType = NonIp` only
 /// Every rule is qualified on `DstPort = 0, DstTrunk = 0` (`cpu_dest_only = true`).
-pub const BUILTIN_COPP_DEFAULTS: [BuiltinCoppRule; 31] = [
+pub const BUILTIN_COPP_DEFAULTS: [BuiltinCoppRule; 32] = [
     // CoS 7: BGP (both dport 179 and active-open peer sport 179) and BFD (3784, 4784)
     BuiltinCoppRule {
         name: "bgp-v4-dst",
@@ -228,6 +228,19 @@ pub const BUILTIN_COPP_DEFAULTS: [BuiltinCoppRule; 31] = [
             mac: [0x01, 0x00, 0x0c, 0xcc, 0xcc, 0xcc],
             mask: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
             ethertype: None,
+        },
+        cos_queue: 6,
+        rate_pps: 2000,
+        burst_pkts: 2000,
+    },
+    BuiltinCoppRule {
+        name: "mvrp",
+        entry_prio: 918,
+        scope: CpuDestScope::AnyCpuPunt,
+        matcher: CoppMatch::L2DstMac {
+            mac: [0x01, 0x80, 0xc2, 0x00, 0x00, 0x21],
+            mask: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ethertype: Some(0x88f5),
         },
         cos_queue: 6,
         rate_pps: 2000,
@@ -1416,7 +1429,7 @@ mod tests {
 
         assert_eq!(by_gid.get(&FieldGroupId::Ipv4Sec), Some(&3));
         assert_eq!(by_gid.get(&FieldGroupId::Ipv6Sec), Some(&3));
-        assert_eq!(by_gid.get(&FieldGroupId::L2Ebtables), Some(&4));
+        assert_eq!(by_gid.get(&FieldGroupId::L2Ebtables), Some(&5));
         assert_eq!(by_gid.get(&FieldGroupId::EgressCpuCopp), Some(&10));
         assert!(by_gid.get(&FieldGroupId::ControlPlane).copied().unwrap_or(0) >= 28);
 
@@ -1627,6 +1640,32 @@ filter add dev swp31s0 ingress chain 100 pref 100 handle 1 protocol 802.1q flowe
                 cpu_queue: None,
                 action: FieldActionKind::Police { policer, .. },
             } if policer.rate_pps().get() == 400 && policer.burst_pps().get() == 100
+        ));
+    }
+
+    #[test]
+    fn builtin_copp_mvrp_lowers_into_l2_ebtables_nonip_cos6() {
+        let entries = builtin_copp_field_entries(0);
+        let mvrp = entries
+            .iter()
+            .find(|e| e.description == "builtin-copp-mvrp")
+            .expect("missing builtin-copp-mvrp rule");
+        assert_eq!(mvrp.priority, 918);
+        assert_eq!(mvrp.rule.group_id(), FieldGroupId::L2Ebtables);
+        assert!(matches!(
+            mvrp.rule,
+            FieldRule::L2Ebtables {
+                in_port: None,
+                ip_type: Some(FieldIpType::NonIp),
+                cpu_dest_only: true,
+                my_station_hit: None,
+                ether_type: Some(0x88f5),
+                dst_mac: Some(([0x01, 0x80, 0xc2, 0x00, 0x00, 0x21], [0xff, 0xff, 0xff, 0xff, 0xff, 0xff])),
+                action: FieldActionKind::Police {
+                    policer,
+                    class_id: Some(6),
+                },
+            } if policer.rate_pps().get() == 2000 && policer.burst_pps().get() == 2000
         ));
     }
 

@@ -1,6 +1,6 @@
 #![cfg_attr(not(feature = "openbcm"), allow(dead_code))]
 
-use lypy_switchd::{config, netlink, platform, replay, sdk, state};
+use lypy_switchd::{config, mvrp, netlink, platform, replay, sdk, state};
 
 #[cfg(feature = "openbcm")]
 use std::collections::{BTreeMap, BTreeSet};
@@ -873,6 +873,7 @@ fn handle_diag_connection(
     is_readonly: bool,
     req_tx: &mpsc::SyncSender<DiagRequest>,
     qsfp_tx: Option<&mpsc::SyncSender<QsfpResetReq>>,
+    mvrp_observer: &mvrp::MvrpObserver,
     read_deadline: Duration,
     write_deadline: Duration,
 ) {
@@ -883,6 +884,12 @@ fn handle_diag_connection(
             return;
         }
     };
+
+    let cmd_tokens: Vec<&str> = cmd.split_whitespace().collect();
+    if matches!(cmd_tokens.as_slice(), ["mvrp", "show"]) {
+        send_diag_reply(stream, &mvrp_observer.format_show(), write_deadline);
+        return;
+    }
 
     if cmd == "qsfp-reset" || cmd.starts_with("qsfp-reset ") {
         if is_readonly {
@@ -972,6 +979,32 @@ impl DiagServer {
         read_deadline: Duration,
         write_deadline: Duration,
     ) -> Result<Self, String> {
+        let mvrp_sock = mvrp::open_mvrp_packet_socket().ok();
+        let mvrp_enabled = mvrp_sock.is_some();
+        if mvrp_enabled {
+            eprintln!("INFO: mvrp dry-run observer listening on AF_PACKET ethertype=0x88f5");
+        }
+        let mvrp_observer = mvrp::MvrpObserver::new(mvrp_enabled);
+        Self::start_with_deadlines_and_mvrp(
+            diag_path,
+            status_path,
+            qsfp_tx,
+            read_deadline,
+            write_deadline,
+            mvrp_sock,
+            mvrp_observer,
+        )
+    }
+
+    fn start_with_deadlines_and_mvrp(
+        diag_path: &Path,
+        status_path: Option<&Path>,
+        qsfp_tx: Option<mpsc::SyncSender<QsfpResetReq>>,
+        read_deadline: Duration,
+        write_deadline: Duration,
+        mvrp_sock: Option<std::os::fd::OwnedFd>,
+        mut mvrp_observer: mvrp::MvrpObserver,
+    ) -> Result<Self, String> {
         let diag_listener = bind_unix_listener_secure(diag_path, 0o600)?;
         let status_listener = match status_path {
             Some(p) => Some(bind_unix_listener_secure(p, 0o640)?),
@@ -985,73 +1018,95 @@ impl DiagServer {
             .name("lypy-diag".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
-                    let mut pfds = Vec::with_capacity(2);
+                    let mut pfds = Vec::with_capacity(3);
                     pfds.push(PollFd {
                         fd: diag_listener.as_raw_fd(),
                         events: POLLIN,
                         revents: 0,
                     });
-                    if let Some(ref sl) = status_listener {
+                    let status_pfd_idx = if let Some(ref sl) = status_listener {
+                        let idx = pfds.len();
                         pfds.push(PollFd {
                             fd: sl.as_raw_fd(),
                             events: POLLIN,
                             revents: 0,
                         });
-                    }
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    let mvrp_pfd_idx = if let Some(ref ms) = mvrp_sock {
+                        let idx = pfds.len();
+                        pfds.push(PollFd {
+                            fd: ms.as_raw_fd(),
+                            events: POLLIN,
+                            revents: 0,
+                        });
+                        Some(idx)
+                    } else {
+                        None
+                    };
                     let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as NfdsT, 50) };
-                    if rc <= 0 {
-                        continue;
-                    }
-                    if (pfds[0].revents & POLLIN) != 0 {
-                        for _ in 0..8 {
-                            if stop_bg.load(Ordering::Acquire) {
-                                break;
-                            }
-                            match diag_listener.accept() {
-                                Ok((mut stream, _)) => {
-                                    handle_diag_connection(
-                                        &mut stream,
-                                        false,
-                                        &req_tx,
-                                        qsfp_tx.as_ref(),
-                                        read_deadline,
-                                        write_deadline,
-                                    );
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(e) => {
-                                    eprintln!("WARN: diag.sock accept error: {}", e);
+                    if rc > 0 {
+                        if (pfds[0].revents & POLLIN) != 0 {
+                            for _ in 0..8 {
+                                if stop_bg.load(Ordering::Acquire) {
                                     break;
+                                }
+                                match diag_listener.accept() {
+                                    Ok((mut stream, _)) => {
+                                        handle_diag_connection(
+                                            &mut stream,
+                                            false,
+                                            &req_tx,
+                                            qsfp_tx.as_ref(),
+                                            &mvrp_observer,
+                                            read_deadline,
+                                            write_deadline,
+                                        );
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) => {
+                                        eprintln!("WARN: diag.sock accept error: {}", e);
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if let Some(ref sl) = status_listener
-                        && (pfds[1].revents & POLLIN) != 0
-                    {
-                        for _ in 0..8 {
-                            if stop_bg.load(Ordering::Acquire) {
-                                break;
-                            }
-                            match sl.accept() {
-                                Ok((mut stream, _)) => {
-                                    handle_diag_connection(
-                                        &mut stream,
-                                        true,
-                                        &req_tx,
-                                        None,
-                                        read_deadline,
-                                        write_deadline,
-                                    );
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(e) => {
-                                    eprintln!("WARN: status.sock accept error: {}", e);
+                        if let (Some(sl), Some(idx)) = (&status_listener, status_pfd_idx)
+                            && (pfds[idx].revents & POLLIN) != 0
+                        {
+                            for _ in 0..8 {
+                                if stop_bg.load(Ordering::Acquire) {
                                     break;
+                                }
+                                match sl.accept() {
+                                    Ok((mut stream, _)) => {
+                                        handle_diag_connection(
+                                            &mut stream,
+                                            true,
+                                            &req_tx,
+                                            None,
+                                            &mvrp_observer,
+                                            read_deadline,
+                                            write_deadline,
+                                        );
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) => {
+                                        eprintln!("WARN: status.sock accept error: {}", e);
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        if let (Some(ms), Some(idx)) = (&mvrp_sock, mvrp_pfd_idx)
+                            && (pfds[idx].revents & POLLIN) != 0
+                        {
+                            mvrp::drain_mvrp_socket(ms.as_raw_fd(), &mut mvrp_observer);
+                        }
                     }
+                    mvrp_observer.maybe_audit(Instant::now());
                 }
             })
             .map_err(|e| format!("spawn diag server thread: {}", e))?;
@@ -1134,7 +1189,11 @@ impl Drop for DiagServer {
 fn is_readonly_diag_cmd(cmd: &str) -> bool {
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     match tokens.as_slice() {
-        ["summary"] | ["copp-stats"] | ["tc-acl", "show"] | ["mirror", "show"] => true,
+        ["summary"]
+        | ["copp-stats"]
+        | ["tc-acl", "show"]
+        | ["mirror", "show"]
+        | ["mvrp", "show"] => true,
         ["port-get", ..] | ["route-lookup", ..] => true,
         _ => false,
     }
@@ -2392,6 +2451,8 @@ mod diag_socket_tests {
         assert!(is_readonly_diag_cmd("copp-stats"));
         assert!(is_readonly_diag_cmd("tc-acl show"));
         assert!(is_readonly_diag_cmd("mirror show"));
+        assert!(is_readonly_diag_cmd("mvrp show"));
+        assert!(!is_readonly_diag_cmd("mvrp set"));
         assert!(is_readonly_diag_cmd("port-get swp32"));
         assert!(is_readonly_diag_cmd("route-lookup default 1.1.1.1"));
         assert!(!is_readonly_diag_cmd("port-set swp32 fec rs"));
@@ -2473,6 +2534,78 @@ mod diag_socket_tests {
         ] {
             assert!(help.contains(flag), "usage missing {}", flag);
         }
+
+        drop(server);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mvrp_show_served_directly_on_status_and_diag_sockets() {
+        let tmp = unique_tmp_dir("lypy-diag-mvrp");
+        let diag_path = tmp.join("diag.sock");
+        let status_path = tmp.join("status.sock");
+        let vty_path = tmp.join("bgpd.vty");
+        let sys_net = tmp.join("net");
+        fs::create_dir_all(sys_net.join("swp30s1.10")).unwrap();
+
+        let listener = UnixListener::bind(&vty_path).unwrap();
+        let bgpd_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while stream.read(&mut b).unwrap() == 1 {
+                if b[0] == 0 {
+                    break;
+                }
+                req.push(b[0]);
+            }
+            let mut resp = br#"{"hs":{"ipv6Unicast":{"peers":{"swp30s1.10":{"idType":"interface"}}}}}"#.to_vec();
+            resp.extend_from_slice(&[0, 0, 0, 0]);
+            stream.write_all(&resp).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut obs = mvrp::MvrpObserver::with_paths(
+            true,
+            vty_path,
+            sys_net,
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        );
+        let frame = mvrp::decode_mvrp_frame(&mvrp::encode_mvrp_frame(
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            &[(10, mvrp::MvrpEvent::JoinIn)],
+        ))
+        .unwrap();
+        obs.record_frame(42, "swp30s1", &frame, Instant::now());
+        bgpd_thread.join().unwrap();
+
+        let server = DiagServer::start_with_deadlines_and_mvrp(
+            &diag_path,
+            Some(&status_path),
+            None,
+            DEFAULT_DIAG_READ_DEADLINE,
+            DEFAULT_DIAG_WRITE_DEADLINE,
+            None,
+            obs,
+        )
+        .unwrap();
+
+        let out_status =
+            run_diag_client_with_paths("mvrp show", None, &status_path, &diag_path).unwrap();
+        assert!(out_status.contains("mvrp_observer enabled=true"), "got: {}", out_status);
+        assert!(
+            out_status.contains("port=swp30s1 ifindex=42 status=MATCH declared=[10] missing_bgp=[] missing_linux=[]"),
+            "got: {}",
+            out_status
+        );
+        assert!(server.req_rx.try_recv().is_err());
+
+        let out_diag =
+            run_diag_client_with_paths("mvrp show", Some(&diag_path), &status_path, &diag_path)
+                .unwrap();
+        assert_eq!(out_diag, out_status);
+        assert!(server.req_rx.try_recv().is_err());
 
         drop(server);
         let _ = fs::remove_dir_all(&tmp);
