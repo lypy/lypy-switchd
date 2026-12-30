@@ -1018,10 +1018,13 @@ mod sys {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    pub fn drain_mvrp_socket(fd: RawFd, observer: &mut MvrpObserver) -> usize {
+    pub fn drain_mvrp_socket_with<F>(fd: RawFd, max_frames: usize, mut on_frame: F) -> usize
+    where
+        F: FnMut(i32, &str, &MvrpFrame),
+    {
         let mut buf = [0u8; MVRP_RECV_BUF_LEN];
         let mut processed = 0usize;
-        for _ in 0..MAX_MVRP_FRAMES_PER_POLL {
+        for _ in 0..max_frames {
             let mut sll = SockAddrLl {
                 sll_family: 0,
                 sll_protocol: 0,
@@ -1068,16 +1071,22 @@ mod sys {
                 Err(_) => continue,
             };
             if let Ok(frame) = decode_mvrp_frame(&buf[..n as usize]) {
-                observer.record_frame(sll.sll_ifindex, ifname, &frame, Instant::now());
+                on_frame(sll.sll_ifindex, ifname, &frame);
                 processed += 1;
             }
         }
         processed
     }
+
+    pub fn drain_mvrp_socket(fd: RawFd, observer: &mut MvrpObserver) -> usize {
+        drain_mvrp_socket_with(fd, MAX_MVRP_FRAMES_PER_POLL, |ifindex, ifname, frame| {
+            observer.record_frame(ifindex, ifname, frame, Instant::now());
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use sys::{drain_mvrp_socket, open_mvrp_packet_socket};
+pub use sys::{drain_mvrp_socket, drain_mvrp_socket_with, open_mvrp_packet_socket};
 
 #[cfg(not(target_os = "linux"))]
 pub fn open_mvrp_packet_socket() -> Result<std::os::fd::OwnedFd, io::Error> {
@@ -1085,6 +1094,18 @@ pub fn open_mvrp_packet_socket() -> Result<std::os::fd::OwnedFd, io::Error> {
         io::ErrorKind::Unsupported,
         "AF_PACKET only supported on Linux",
     ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn drain_mvrp_socket_with<F>(
+    _fd: std::os::fd::RawFd,
+    _max_frames: usize,
+    _on_frame: F,
+) -> usize
+where
+    F: FnMut(i32, &str, &MvrpFrame),
+{
+    0
 }
 
 #[cfg(not(target_os = "linux"))]
